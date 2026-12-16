@@ -1,2 +1,2 @@
-telethon
-pillow
+telethon>=1.36,<2
+Pillow>=10.1
