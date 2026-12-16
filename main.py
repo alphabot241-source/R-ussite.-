@@ -1,0 +1,1259 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+AlphaBot Gateway
+Lit le groupe Telegram d'AlphaBot, reconnait signaux / BE / modif SL-TP / cloture,
+bloque les doublons (SQLite persistant) et depose des commandes pour l'EA MT5.
+
+    python main.py          -> production (Render ou PC)
+    python main.py --test   -> tests hors ligne
+"""
+import asyncio
+import hashlib
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+# ============================== CONFIG ==============================
+API_ID = int(os.environ.get("API_ID") or 0)
+API_HASH = os.environ.get("API_HASH", "")
+GROUP = int(os.environ.get("GROUP", "-1003612048875"))
+SESSION = "alphabot_session"
+
+# Dossier "Common\Files\alphabot" de MT5 (celui que lit l'EA)
+_od = os.environ.get("ALPHABOT_DIR") or ("/tmp/alphabot" if os.environ.get("RENDER") else "")
+OUT_DIR = Path(_od) if _od else Path(os.environ.get("APPDATA", ".")) / "MetaQuotes" / "Terminal" / "Common" / "Files" / "alphabot"
+DB_PATH = os.environ.get("DB_PATH") or ("/tmp/gateway.db" if os.environ.get("RENDER") else "gateway.db")
+
+DEDUP_WINDOW_H = 24      # meme contenu de signal dans cette fenetre = doublon
+TP_PICK = 1              # si le signal contient TP1/TP2/TP3 : lequel envoyer a l'EA
+POLL_SEC = 45            # filet de securite : relit les derniers messages (reconnexion)
+BACKLOG = 25             # nombre de messages relus a chaque passage
+DEFAULT_WIDEN = 10.0     # % dont l'EA elargit le SL apres un reject (modifiable via /widen)
+MAX_RETRY = 3            # nb max de nouvelles tentatives de l'EA apres reject
+REPORT_GROUP = int(os.environ.get("REPORT_GROUP", "-5216516379"))   # groupe qui recoit les infos du compte + le journal de l'EA
+ACCOUNT_REPORT_MIN = 60      # rapport automatique du compte toutes les X minutes
+ACCOUNT_STALE_SEC = 300      # si l'EA n'a pas mis a jour account.txt depuis X s : alerte
+BROKER_NAME = "Exness"
+RISK_TOL = 5.0               # tolerance sur le risque en $ (risque 50 => accepte entre 45 et 55)
+UNCONSUMED_SEC = 60          # commande non lue par l'EA depuis X s => alerte dans le groupe
+REBUILD_N = 120             # demarrage a froid : nb de messages rejoues pour reconstruire la base
+FRESH_SEC = 90               # messages plus recents que ca : laisses au traitement normal (envoyes a l'EA)
+FORWARD_EA_EVENTS = False    # ancien journal events.log (remplace par les rapports de l'EA)  # renvoie le journal de l'EA dans tes "Messages enregistres" Telegram
+# ====================================================================
+
+log = logging.getLogger("gateway")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS signals(
+  signal_id TEXT PRIMARY KEY, msg_id INTEGER UNIQUE, reply_to INTEGER,
+  symbol TEXT, side TEXT, fingerprint TEXT, entry REAL, sl REAL, tp REAL, lot REAL,
+  status TEXT, ts REAL, raw TEXT);
+CREATE INDEX IF NOT EXISTS ix_fp ON signals(fingerprint, ts);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS events(
+  event_id TEXT PRIMARY KEY, signal_id TEXT, kind TEXT, msg_id INTEGER, ts REAL);
+"""
+
+
+def open_db(path):
+    db = sqlite3.connect(str(path), check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    return db
+
+
+def fp(*parts):
+    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()[:16]
+
+
+# ============================== REGLAGES / COMMANDES ==============================
+DEFAULTS = {"enabled": "1", "risk": "0", "widen": str(DEFAULT_WIDEN), "belock": "1", "berr": "2"}
+
+
+def get_settings(db):
+    s = dict(DEFAULTS)
+    for r in db.execute("SELECT key, value FROM settings"):
+        s[r["key"]] = r["value"]
+    return {"enabled": s["enabled"] == "1", "risk": float(s["risk"]), "belock": float(s["belock"]), "berr": float(s["berr"]),
+            "widen": float(s["widen"])}
+
+
+def set_setting(db, key, value):
+    db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               (key, str(value)))
+    db.commit()
+
+
+def describe(st):
+    sizing = f"risque {st['risk']:g} $ par trade" if st["risk"] > 0 else "lot du signal (aucun risque defini)"
+    auto = (f"BE auto : l'EA met le BE+ a RR{st['berr']:g} sans attendre le bot"
+            if st["berr"] > 0 else "BE auto : desactive (BE sur message du bot seulement)")
+    return (f"Etat : {'ACTIF' if st['enabled'] else 'EN PAUSE'}\n"
+            f"Taille : {sizing}\nBE+ : profit minimum {st['belock']:g} $ apres frais\n{auto}\nElargissement SL si reject : {st['widen']}% (max {MAX_RETRY} essais)")
+
+
+HELP = ("Commandes :\n"
+        "/stop : plus de nouvelles entrees (positions ouvertes conservees)\n"
+        "/start : reprend les entrees\n"
+        "/risk 50 : risque de 50 $ par trade (l'EA calcule le lot)\n"
+        "/auto : annule le risque, reprend le lot du signal\n"
+        "/widen 10 : SL elargi de 10% maximum au total (spread / reject)\n"
+        "/berr 2 : BE automatique quand le prix atteint RR2 (0 = seulement sur message du bot)\n"
+        "/be 1 : BE+ = au moins 1 $ de profit apres frais (0 = BE pur)\n"
+        "/ping : teste la liaison avec l'EA (sans trader)\n"
+        "/status : etat actuel\n"
+        "/account : envoie les infos du compte dans le groupe")
+
+
+def handle_control(db, out_dir, text):
+    """Commande Telegram ecrite dans 'Messages enregistres'. Renvoie le texte de reponse."""
+    parts = text.strip().split()
+    cmd = parts[0].lower().split("@")[0]
+    arg = None
+    if len(parts) > 1:
+        try:
+            arg = to_f(parts[1])
+        except ValueError:
+            return "Valeur invalide."
+
+    def ctrl(action, value=""):
+        emit(out_dir, {"id": fp("CTRL", action, value, time.time_ns()), "kind": "CTRL",
+                       "action": action, "value": value, "ts": int(time.time())})
+
+    if cmd == "/stop":
+        set_setting(db, "enabled", 0); ctrl("STOP")
+    elif cmd == "/start":
+        set_setting(db, "enabled", 1); ctrl("START")
+    elif cmd == "/risk":
+        if arg is None or arg <= 0:
+            return "Usage : /risk 50  (montant en $ par trade)"
+        set_setting(db, "risk", arg); ctrl("RISK", arg)
+    elif cmd == "/auto":
+        set_setting(db, "risk", 0); ctrl("AUTO")
+    elif cmd == "/berr":
+        if arg is None or not (0 <= arg <= 20):
+            return "Usage : /berr 2  (BE auto a RR2 ; 0 = desactive)"
+        set_setting(db, "berr", arg); ctrl("BERR", arg)
+    elif cmd == "/be":
+        if arg is None or arg < 0:
+            return "Usage : /be 1  (profit minimum en $ apres frais, 0 = BE pur)"
+        set_setting(db, "belock", arg); ctrl("BELOCK", arg)
+    elif cmd == "/widen":
+        if arg is None or not (0 <= arg <= 50):
+            return "Usage : /widen 10  (entre 0 et 50%)"
+        set_setting(db, "widen", arg); ctrl("WIDEN", arg)
+    elif cmd == "/ping":
+        ctrl("PING")
+        return "Ping envoyé à l'EA : sa réponse (joignable + prêt à trader ?) arrive dans le groupe."
+    elif cmd == "/status":
+        n = db.execute("SELECT COUNT(*) FROM signals WHERE status NOT IN ('CLOSED','SKIPPED')").fetchone()[0]
+        return describe(get_settings(db)) + f"\nSignaux ouverts suivis : {n}"
+    elif cmd in ("/help", "/aide"):
+        return HELP
+    else:
+        return None
+    return "OK.\n" + describe(get_settings(db))
+
+
+# ============================== RAPPORT COMPTE ==============================
+def read_account(out_dir):
+    path = Path(out_dir) / "account.txt"
+    if not path.exists():
+        return None
+    d = {"pos": []}
+    for line in path.read_text(encoding="cp1252", errors="replace").splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k == "pos":
+            d["pos"].append(v)
+        else:
+            d[k] = v
+    return d
+
+
+def format_account(d, now=None):
+    now = now or time.time()
+
+    def num(k, sign=False):
+        try:
+            return f"{float(d.get(k, 0)):{'+' if sign else ''},.2f}"
+        except ValueError:
+            return "?"
+
+    cur = d.get("currency", "")
+    try:
+        age = now - float(d.get("ts", 0))
+    except ValueError:
+        age = 1e9
+    lines = [f"Compte MT5 {d.get('login', '?')} ({d.get('server', '?')})",
+             f"Solde : {num('balance')} {cur}",
+             f"Equite : {num('equity')} {cur}",
+             f"Profit flottant : {num('profit', True)} {cur}",
+             f"Marge libre : {num('margin_free')} {cur}"]
+    try:
+        if float(d.get("margin_level", 0)) > 0:
+            lines.append(f"Niveau de marge : {float(d['margin_level']):,.0f} %")
+    except ValueError:
+        pass
+    lines.append(f"Positions ouvertes : {d.get('positions', len(d['pos']))}")
+    for row in d["pos"]:
+        try:
+            sym, side, vol, pr = row.split(",")
+            lines.append(f"  - {sym} {side} {vol} lot | {float(pr):+.2f}")
+        except ValueError:
+            lines.append("  - " + row)
+    if d.get("ready") == "0":
+        lines.append(f"⚠️ Trading BLOQUÉ : {d.get('ready_note', '?')}")
+    if age > ACCOUNT_STALE_SEC:
+        lines.append(f"ATTENTION : donnees vieilles de {int(age // 60)} min. MT5 ou l'EA ne repond plus ?")
+    return "\n".join(lines)
+
+
+# ============================== RAPPORTS DE L'EA ==============================
+SKIP_REASONS = {
+    "PAUSED": "Trading en pause (/stop)",
+    "STALE": "Signal trop ancien : ignoré par sécurité",
+    "NO_SYMBOL": "Symbole introuvable chez le broker",
+    "SPREAD": "Spread trop large par rapport au SL",
+    "ENTRY_FAR": "Prix actuel trop éloigné de l'entrée du signal",
+    "SL_PASSED": "SL déjà dépassé",
+    "SL_TOO_CLOSE": "SL trop proche (spread + stops level) : élargissement nécessaire au-delà de la limite",
+    "TP_TOO_CLOSE": "TP trop proche ou déjà dépassé",
+    "RISK_LOT": "Risque demandé impossible à respecter (tolérance / pas de lot du broker)",
+    "NO_PRICE": "Pas de cotation",
+    "NOT_READY": "EA joignable mais le trading est bloqué côté MT5",
+    "MARKET_CLOSED": "Symbole non tradable (marché fermé ?)",
+}
+
+
+def read_kv(path):
+    d = {}
+    for line in Path(path).read_text(encoding="cp1252", errors="replace").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+def _px(r, key):
+    try:
+        return f"{float(r[key]):.{int(r.get('digits', 2))}f}"
+    except (KeyError, ValueError):
+        return "?"
+
+
+def _n(r, key, nd=2):
+    try:
+        return f"{float(r[key]):,.{nd}f}"
+    except (KeyError, ValueError):
+        return "?"
+
+
+def _ready_line(r):
+    if r.get("ready") == "0":
+        return f"⚠️ Trading BLOQUÉ : {r.get('note', '?')}"
+    if r.get("ready") == "1":
+        return "Prêt à trader ✅ (broker connecté, Algo Trading actif)"
+    return ""
+
+
+def format_report(r):
+    k = r.get("kind", "")
+    sym, side = r.get("symbol", "?"), r.get("side", "")
+    sd = {"BUY": "ACHAT", "SELL": "VENTE"}.get(side, side)
+    head = f"{sym} {sd}".strip()
+    B = BROKER_NAME
+    if k == "OPENED":
+        out = [f"{'🟢' if side == 'BUY' else '🔴'} {head} ouvert sur {B}",
+               f"Entrée : {_px(r, 'fill')} (signal {_px(r, 'signal_entry')})",
+               f"SL : {_px(r, 'sl')}   |   TP : {_px(r, 'tp')}",
+               f"Lot : {_n(r, 'lot')}   |   Risque : {_n(r, 'risk')} $ (cible {_n(r, 'risk_target', 0)} $)",
+               f"Spread : {_px(r, 'spread')}   |   RR : 1:{_n(r, 'rr')}"]
+        try:
+            if float(r.get("widen_pct", 0)) > 0:
+                out.append(f"SL élargi de {float(r['widen_pct']):.1f} % (signal : {_px(r, 'sl_signal')}) "
+                           f"- tentative {r.get('attempts', '?')}")
+        except ValueError:
+            pass
+        try:
+            if float(r.get("be_rr", 0)) > 0:
+                out.append(f"BE+ automatique à RR{float(r['be_rr']):g} (prix {_px(r, 'be_trigger')})")
+        except ValueError:
+            pass
+        out.append("SL/TP vérifiés sur le compte ✅" if r.get("verified") == "1"
+                   else "⚠️ SL/TP NON confirmés sur le compte : vérifie MT5 !")
+        return "\n".join(out)
+    if k == "SKIPPED":
+        why = SKIP_REASONS.get(r.get("reason", ""), r.get("reason", "?"))
+        extra = f"\nSpread : {_px(r, 'spread')}" if r.get("reason") == "SPREAD" else ""
+        if r.get("reason") in ("NOT_READY", "MARKET_CLOSED") and r.get("note"):
+            extra = f"\nDétail : {r['note']}"
+        return f"⛔ Signal {head} NON pris sur {B}\nRaison : {why}{extra}"
+    if k == "FAILED":
+        return (f"❌ Ordre {head} refusé sur {B} après {r.get('attempts', '?')} essai(s)\n"
+                f"Broker : {r.get('note', '?')}")
+    if k == "BE_TRIGGER":
+        return (f"🎯 RR{_n(r, 'rr', 1)} atteint sur {head} (prix {_px(r, 'price')}) → BE+ automatique en cours "
+                f"(sans attendre le bot)")
+    if k == "BE_OK":
+        return (("🤖 BE automatique " if r.get("auto") == "1" else "") + f"🔒 BE+ appliqué sur {B} ✅\\n{head} | SL {_px(r, 'old_sl')} → {_px(r, 'new_sl')} "
+                f"(entrée {_px(r, 'open')})\\nProfit minimum garanti ≈ {_n(r, 'lock')} $ après frais "
+                f"(frais estimés {_n(r, 'fees')} $)\\nVérifié 2 fois (écriture + relecture)")
+    if k == "BE_ALREADY":
+        return f"🔒 {head} : SL déjà au BE+ ou mieux ({_px(r, 'new_sl')}) sur {B} ✅"
+    if k == "BE_FALLBACK":
+        return (f"🛡 {head} : BE+ ({_px(r, 'be_target')}) pas encore possible (prix trop proche / stops level).\\n"
+                f"SL placé au plus proche autorisé : {_px(r, 'new_sl')}.\\n"
+                "L'EA le remonte automatiquement au BE+ dès que c'est possible.")
+    if k == "BE_CLOSED":
+        return (f"✅ {head} clôturé au marché sur {B} : SL au BE+ impossible (stops level) mais profit net "
+                f"≥ minimum.\\nRésultat : {_n(r, 'profit')} $")
+    if k == "BE_PENDING":
+        return (f"⏳ BE+ en cours sur {head} : {r.get('note', '?')}.\\n"
+                "L'EA réessaie chaque seconde en adaptant le niveau (aucune action de ta part).")
+    if k == "BE_FAILED":
+        return f"🚨 BE+ non appliqué sur {head} ({B}) : {r.get('note', '')}"
+    if k == "BE_GONE":
+        return "ℹ️ BE demandé mais la position est déjà fermée."
+    if k == "MOD_OK":
+        return (f"✏️ {head} modifié sur {B} ✅\nSL {_px(r, 'old_sl')} → {_px(r, 'new_sl')} | "
+                f"TP {_px(r, 'old_tp')} → {_px(r, 'new_tp')}")
+    if k == "MOD_FAILED":
+        return f"🚨 Modification SL/TP échouée sur {head} ({B}) : {r.get('note', '')}"
+    if k == "CLOSE_OK":
+        return f"✅ {head} clôturé sur {B} | résultat {_n(r, 'profit')} $"
+    if k == "CLOSE_FAILED":
+        return f"🚨 Clôture échouée sur {head} ({B}) : {r.get('note', '')}"
+    if k == "NOTFOUND":
+        return f"ℹ️ {r.get('cmd', '?')} reçu pour {sym} mais aucune position correspondante (signal non pris ?)."
+    if k == "CTRL":
+        if r.get("action") == "PING":
+            return "🏓 EA joignable ✅\n" + _ready_line(r)
+        return (f"⚙️ EA : {r.get('action', '?')} {r.get('value', '')} reçu - "
+                f"trading {'ACTIF' if r.get('enabled') == '1' else 'EN PAUSE'}\n" + _ready_line(r)).strip()
+    if k == "EA_START":
+        return f"🟢 EA démarré sur le compte {r.get('login', '?')} ({B})\n" + _ready_line(r)
+    return f"{k} {r}"
+
+
+def _font(size, bold=False):
+    from PIL import ImageFont
+    names = ["arialbd.ttf", "DejaVuSans-Bold.ttf"] if bold else ["arial.ttf", "DejaVuSans.ttf"]
+    for n in names:
+        try:
+            return ImageFont.truetype(n, size)
+        except Exception:
+            pass
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def render_card(r, path):
+    """Image : fiche du trade + echelle des niveaux TP / entree / SL. False si Pillow absent."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return False
+    try:
+        W, H = 1000, 600
+        buy = r.get("side") == "BUY"
+        acc = "#22c55e" if buy else "#ef4444"
+        img = Image.new("RGB", (W, H), "#0f172a")
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, W, 90], fill=acc)
+        d.text((30, 20), f"{'ACHAT' if buy else 'VENTE'}  {r.get('symbol', '')}", font=_font(46, True), fill="#0f172a")
+        d.text((W - 230, 30), BROKER_NAME, font=_font(36, True), fill="#0f172a")
+        rows = [("Entrée", _px(r, "fill")), ("Stop Loss", _px(r, "sl")), ("Take Profit", _px(r, "tp")),
+                ("Spread", _px(r, "spread")), ("Lot", _n(r, "lot")),
+                ("Risque", f"{_n(r, 'risk')} $  (cible {_n(r, 'risk_target', 0)} $)"), ("RR", f"1 : {_n(r, 'rr')}")]
+        y = 120
+        for lab, val in rows:
+            d.text((30, y), lab, font=_font(26), fill="#94a3b8")
+            d.text((235, y), val, font=_font(30, True), fill="#f8fafc")
+            y += 58
+        if r.get("verified") == "1":
+            d.text((30, y + 5), "SL/TP vérifiés sur le compte", font=_font(24), fill="#22c55e")
+        try:
+            fill, sl, tp = float(r["fill"]), float(r["sl"]), float(r["tp"])
+            sls = float(r.get("sl_signal", sl))
+            spread = float(r.get("spread", 0))
+        except (KeyError, ValueError):
+            img.save(path)
+            return True
+        lv = [fill, sl, tp, sls]
+        hi, lo = max(lv), min(lv)
+        pad = (hi - lo) * 0.15 or 1.0
+        hi, lo = hi + pad, lo - pad
+        top, bot, x0, x1 = 130, 540, 640, 960
+        Y = lambda v: top + (hi - v) / (hi - lo) * (bot - top)
+        d.line([x0, top, x0, bot], fill="#334155", width=3)
+        sh = max(8.0, abs(Y(fill + spread) - Y(fill)))
+        d.rectangle([x0, Y(fill) - sh / 2, x1, Y(fill) + sh / 2], fill="#f59e0b")
+        for val, col, lab in ((tp, "#22c55e", "TP"), (fill, "#f8fafc", "Entrée"), (sl, "#ef4444", "SL")):
+            yy = Y(val)
+            d.line([x0, yy, x1, yy], fill=col, width=4)
+            d.text((x0 + 10, yy - 34), f"{lab}  {_px(r, {'TP': 'tp', 'Entrée': 'fill', 'SL': 'sl'}[lab])}",
+                   font=_font(24, True), fill=col)
+        if abs(sls - sl) > 1e-12:
+            yy = Y(sls)
+            for xx in range(x0, x1, 24):
+                d.line([xx, yy, xx + 12, yy], fill="#94a3b8", width=2)
+            d.text((x0 + 10, yy + 4), f"SL signal {_px(r, 'sl_signal')}", font=_font(20), fill="#94a3b8")
+        d.text((x0 + 10, Y(fill) + sh / 2 + 4), "bande = spread", font=_font(18), fill="#f59e0b")
+        img.save(path)
+        return True
+    except Exception as e:
+        log.warning("render_card: %s", e)
+        return False
+
+
+async def forward_reports(client):
+    rdir = OUT_DIR / "reports"
+    while True:
+        await asyncio.sleep(2)
+        try:
+            files = sorted(rdir.glob("rep_*.txt")) if rdir.exists() else []
+            for f in files:
+                try:
+                    r = read_kv(f)
+                    text = format_report(r)
+                    sent = False
+                    if r.get("kind") == "OPENED":
+                        png = Path(tempfile.gettempdir()) / (f.stem + ".png")
+                        if render_card(r, png):
+                            await client.send_file(REPORT_GROUP, str(png), caption=text)
+                            sent = True
+                            png.unlink(missing_ok=True)
+                    if not sent:
+                        await client.send_message(REPORT_GROUP, text)
+                except (OSError, ValueError) as e:      # fichier illisible : on ne bloque pas la file
+                    log.warning("rapport %s illisible: %s", f.name, e)
+                (rdir / "done").mkdir(exist_ok=True)
+                os.replace(f, rdir / "done" / f.name)
+        except Exception as e:
+            log.warning("forward_reports: %s", e)
+
+
+async def watch_unconsumed(client):
+    """Filet de securite : une commande que l'EA n'a pas lue = MT5/EA arrete."""
+    alerted = set()
+    while True:
+        await asyncio.sleep(15)
+        try:
+            for f in OUT_DIR.glob("cmd_*.txt"):
+                age = time.time() - f.stat().st_mtime
+                if age > UNCONSUMED_SEC and f.name not in alerted:
+                    alerted.add(f.name)
+                    try:
+                        c = read_kv(f)
+                    except OSError:
+                        continue
+                    await client.send_message(
+                        REPORT_GROUP, f"🚨 Commande {c.get('kind', '?')} {c.get('symbol', '')} {c.get('side', '')} "
+                                      f"NON prise en compte par l'EA depuis {int(age)} s.\n"
+                                      f"MT5 ou l'EA est arrêté / déconnecté ? Vérifie le compte {BROKER_NAME}.")
+        except Exception as e:
+            log.warning("watch_unconsumed: %s", e)
+
+
+# ============================== PARSEUR ==============================
+# A ADAPTER si besoin au format exact des messages d'AlphaBot.
+# Les messages non reconnus sont ecrits dans gateway.log ("NON RECONNU").
+
+CCY = {"USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD", "XAU", "XAG",
+       "SGD", "MXN", "ZAR", "NOK", "SEK", "PLN", "TRY", "BTC", "ETH"}
+EXTRA = {"US30", "US500", "NAS100", "USTEC", "GER40", "DE30", "UK100", "SPX500", "JP225"}
+NUM = r"(\d+(?:[.,]\d+)?)"
+SEP = r"[\s:=*\u279c>\u2192$@\-\u2013]*"
+OPT = r"(?:\([^)]*\))?"
+RE_SIDE = re.compile(r"\b(BUY|SELL|ACHAT|VENTE|LONG|SHORT)\b")
+SIDE_MAP = {"BUY": "BUY", "ACHAT": "BUY", "LONG": "BUY",
+            "SELL": "SELL", "VENTE": "SELL", "SHORT": "SELL"}
+RE_BE = re.compile(r"\b(?:BE|BREAK\s*-?\s*EVEN|BREAKEVEN)\b")
+RE_MODIF = re.compile(r"\b(MODIF\w*|UPDATE\w*|MOVE\w*|D[\u00c9E]PLAC\w*|NOUVEA\w*|NEW|AJUST\w*|SHIFT)\b")
+RE_CLOSE = re.compile(r"\b(CLOSE|CLOSED|CL[\u00d4O]TUR\w*|FERM\w*)\b")
+
+
+def to_f(s):
+    s = s.replace(" ", "")
+    if "," in s and "." in s:
+        s = s.replace(",", "")
+    else:
+        s = s.replace(",", ".")
+    return float(s)
+
+
+def find_num(label, T):
+    m = re.search(label + r"\s*" + OPT + SEP + NUM, T)
+    return to_f(m.group(1)) if m else None
+
+
+def _is_sym(t):
+    return (t in EXTRA
+            or (len(t) == 6 and t[:3] in CCY and t[3:] in CCY)
+            or re.fullmatch(r"(BTC|ETH|SOL|XRP|LTC|BNB|DOGE|ADA)USD", t) is not None)
+
+
+def find_symbol(T):
+    """Renvoie le symbole de BASE (sans suffixe broker : GBPUSDm, XAUUSDz, EURUSD_m -> EURUSD)."""
+    T2 = re.sub(r"\b([A-Z]{3})\s*/\s*([A-Z]{3,4})\b", r"\1\2", T)
+    for tok in re.findall(r"\b[A-Z0-9_]{4,10}\b", T2):
+        t = tok[:-1] if tok.endswith("USDT") else tok
+        for cut in (0, 1, 2):  # on tolere jusqu'a 2 caracteres de suffixe
+            c = t[:len(t) - cut] if cut else t
+            if len(c) >= 4 and _is_sym(c):
+                return c
+    return None
+
+
+def find_side(T):
+    m = RE_SIDE.search(T)
+    return SIDE_MAP[m.group(1)] if m else None
+
+
+def find_tps(T):
+    tps = {}
+    for m in re.finditer(r"\bTP(\d)?\s*" + OPT + SEP + NUM, T):
+        idx = int(m.group(1)) if m.group(1) else len(tps) + 1
+        tps.setdefault(idx, to_f(m.group(2)))
+    if not tps:
+        for m in re.finditer(r"TAKE\s*PROFIT\s*" + OPT + SEP + NUM, T):
+            tps.setdefault(len(tps) + 1, to_f(m.group(1)))
+    return tps
+
+
+def parse_signal(T):
+    side, sym = find_side(T), find_symbol(T)
+    sl = find_num(r"(?:STOP\s*LOSS|\bSL\b)", T)
+    tps = find_tps(T)
+    if not (side and sym and sl and tps):
+        return None
+    tp = tps.get(TP_PICK) or tps[min(tps)]
+    entry = find_num(r"(?:ENTR[\u00c9E]E|ENTRY|PRICE|PRIX|@)", T) or 0.0
+    lot = find_num(r"\bLOTS?\b", T) or 0.0
+    if entry <= 0:  # sans prix d'entree = recap/stat, pas un signal
+        return None
+    ok = (sl < entry < tp) if side == "BUY" else (tp < entry < sl)
+    if not ok:
+        log.warning("Signal incoherent ignore: %s %s e=%s sl=%s tp=%s", side, sym, entry, sl, tp)
+        return None
+    return {"symbol": sym, "side": side, "entry": entry, "sl": sl, "tp": tp, "lot": lot}
+
+
+def parse_be(T):
+    if len(T) > 400 or not RE_BE.search(T):
+        return None
+    clean = re.sub(r"\bR{1,2}\s*[:=]?\s*\d+(?:[.,]\d+)?", "", T)  # retire RR1, RR 2.5...
+    m = re.search(r"(?:BE|BREAK\s*-?\s*EVEN|BREAKEVEN)\b[^\d\n]{0,20}?(\d{3,}(?:[.,]\d+)?|\d+[.,]\d+)", clean)
+    return {"kind": "BE", "price": to_f(m.group(1)) if m else 0.0}
+
+
+def parse_mod(T):
+    if not RE_MODIF.search(T):
+        return None
+    sl = find_num(r"(?:STOP\s*LOSS|\bSL\b)", T)
+    tps = find_tps(T)
+    tp = tps.get(TP_PICK) or (tps[min(tps)] if tps else None)
+    if not sl and not tp:
+        return None
+    return {"kind": "MOD", "sl": sl or 0.0, "tp": tp or 0.0}
+
+
+def parse_close(T):
+    return {"kind": "CLOSE"} if RE_CLOSE.search(T) else None
+
+
+# ============================== COEUR ==============================
+def emit(out_dir, cmd):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = f"cmd_{time.time_ns() // 1_000_000:013d}_{cmd['id']}.txt"
+    tmp = out_dir / (name + ".tmp")
+    tmp.write_text("\n".join(f"{k}={v}" for k, v in cmd.items()) + "\n",
+                   encoding="ascii", errors="replace")
+    os.replace(tmp, out_dir / name)  # ecriture atomique
+    log.info("COMMANDE -> %s", {k: cmd[k] for k in ("kind", "signal_id", "symbol", "side", "price", "sl", "tp") if k in cmd})
+    return cmd
+
+
+RE_RECAP = re.compile(r"WINRATE|PROFIT\s*FACTOR|PAR ACTIF|R[\u00c9E]GLAGES ACTUELS|QML (?:GAGNANT|PERDANT)|SESSION (?:ASIE|LONDRES|NEW)")
+RE_RESULT = re.compile(r"BE TOUCH|\bTP\s*\u2705|\bSL\s*\u274c")
+RE_RR_OK = re.compile(r"\bRR\d\s*\u2705")
+
+
+def mark_closed(db, T, ts):
+    sym, sd = find_symbol(T), find_side(T)
+    if not sym:
+        return
+    q = "SELECT signal_id FROM signals WHERE symbol=? AND status NOT IN ('CLOSED','SKIPPED') AND ts>?"
+    a = [sym, ts - 48 * 3600]
+    if sd:
+        q += " AND side=?"
+        a.append(sd)
+    r = db.execute(q + " ORDER BY ts ASC LIMIT 1", a).fetchone()  # le plus ancien encore ouvert
+    if r:
+        db.execute("UPDATE signals SET status='CLOSED' WHERE signal_id=?", (r["signal_id"],))
+        db.commit()
+
+
+def resolve_target(db, reply_to, T, ts):
+    """Retrouve le signal d'origine. Jamais de BE 'global' : reponse directe, sinon actif unique."""
+    if reply_to:
+        r = db.execute("SELECT signal_id FROM signals WHERE msg_id=?", (reply_to,)).fetchone()
+        if r:
+            return r["signal_id"]
+    sym = find_symbol(T)
+    if sym:
+        rows = db.execute("SELECT signal_id, side FROM signals WHERE symbol=? AND status NOT IN ('CLOSED','SKIPPED') AND ts>?",
+                          (sym, ts - 48 * 3600)).fetchall()
+        sd = find_side(T)
+        if sd:
+            rows = [r for r in rows if r["side"] == sd]
+        if len(rows) == 1:
+            return rows[0]["signal_id"]
+        if len(rows) > 1:  # plusieurs ouverts : le plus recent
+            return db.execute("SELECT signal_id FROM signals WHERE signal_id IN (%s) ORDER BY ts DESC LIMIT 1"
+                              % ",".join("?" * len(rows)), [r["signal_id"] for r in rows]).fetchone()["signal_id"]
+    return None
+
+
+def _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig):
+    content = fp(sig["symbol"], sig["side"], sig["entry"], sig["sl"], sig["tp"])
+    row = db.execute("SELECT signal_id, fingerprint, status FROM signals WHERE msg_id=?", (msg_id,)).fetchone()
+    if row:
+        if row["status"] == "SKIPPED":
+            return None
+        if row["fingerprint"] == content:
+            log.info("DOUBLON ignore (meme message) msg=%s", msg_id)
+            return None
+        # message AlphaBot edite : on propage la nouvelle valeur SL/TP
+        db.execute("UPDATE signals SET fingerprint=?, entry=?, sl=?, tp=?, raw=? WHERE signal_id=?",
+                   (content, sig["entry"], sig["sl"], sig["tp"], text, row["signal_id"]))
+        db.commit()
+        eid = fp("MOD", row["signal_id"], sig["sl"], sig["tp"])
+        try:
+            db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (eid, row["signal_id"], "MOD", msg_id, ts))
+            db.commit()
+        except sqlite3.IntegrityError:
+            return None
+        return emit(out_dir, {"id": eid, "kind": "MOD", "signal_id": row["signal_id"],
+                              "symbol": sig["symbol"], "sl": sig["sl"], "tp": sig["tp"],
+                              "msg_id": msg_id, "ts": int(ts)})
+    dup = db.execute("SELECT signal_id FROM signals WHERE fingerprint=? AND ts>?",
+                     (content, ts - DEDUP_WINDOW_H * 3600)).fetchone()
+    if dup:
+        log.info("DOUBLON ignore (meme contenu que %s) msg=%s", dup["signal_id"], msg_id)
+        return None
+    sid = fp(msg_id, content)
+    st = get_settings(db)
+    status = "RECEIVED" if st["enabled"] else "SKIPPED"
+    db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (sid, msg_id, reply_to, sig["symbol"], sig["side"], content, sig["entry"],
+                sig["sl"], sig["tp"], sig["lot"], status, ts, text))
+    db.commit()
+    if not st["enabled"]:
+        log.info("PAUSE : signal %s %s memorise mais NON envoye (msg=%s)", sig["side"], sig["symbol"], msg_id)
+        return None
+    return emit(out_dir, {"id": sid, "kind": "OPEN", "signal_id": sid, "symbol": sig["symbol"],
+                          "side": sig["side"], "entry": sig["entry"], "sl": sig["sl"],
+                          "tp": sig["tp"], "lot": sig["lot"], "risk_usd": st["risk"], "be_rr": st["berr"], "lock_usd": st["belock"],
+                          "sl_widen_pct": st["widen"], "max_retry": MAX_RETRY, "risk_tol": RISK_TOL,
+                          "msg_id": msg_id, "ts": int(ts)})
+
+
+def process(db, out_dir, msg_id, reply_to, text, ts):
+    T = text.upper()
+    if RE_RECAP.search(T):
+        log.info("RECAP ignore msg=%s", msg_id)
+        return None
+    if RE_RESULT.search(T):  # TP/SL/BE touche : trade termine, aucune commande
+        mark_closed(db, T, ts)
+        return None
+    if RE_RR_OK.search(T):
+        return None
+    if reply_to and RE_MODIF.search(T):
+        cmd = parse_mod(T)
+        sig = None if cmd else parse_signal(T)
+    else:
+        sig = parse_signal(T)
+        cmd = None
+    if sig:
+        return _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig)
+    cmd = cmd or parse_be(T) or parse_mod(T) or parse_close(T)
+    if not cmd:
+        log.info("NON RECONNU msg=%s: %s", msg_id, text[:200].replace("\n", " | "))
+        return None
+    sid = resolve_target(db, reply_to, T, ts)
+    if not sid:
+        log.warning("%s ignore: signal d'origine introuvable ou ambigu (msg=%s)", cmd["kind"], msg_id)
+        return None
+    eid = fp(cmd["kind"], sid, cmd.get("price", 0), cmd.get("sl", 0), cmd.get("tp", 0))
+    try:
+        db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (eid, sid, cmd["kind"], msg_id, ts))
+        db.commit()
+    except sqlite3.IntegrityError:
+        log.info("%s deja transmis pour %s : ignore", cmd["kind"], sid)
+        return None
+    if cmd["kind"] == "CLOSE":
+        db.execute("UPDATE signals SET status='CLOSED' WHERE signal_id=?", (sid,))
+        db.commit()
+    sym = db.execute("SELECT symbol FROM signals WHERE signal_id=?", (sid,)).fetchone()["symbol"]
+    extra = {"lock_usd": get_settings(db)["belock"]} if cmd["kind"] == "BE" else {}
+    return emit(out_dir, {"id": eid, "signal_id": sid, "symbol": sym, "msg_id": msg_id,
+                          "ts": int(ts), **cmd, **extra})
+
+
+# ============================== TELEGRAM ==============================
+def rebuild_db(db, items, now=None, fresh_sec=None):
+    """Demarrage a froid (base vide, ex. Render) : rejoue l'historique recent SANS rien envoyer a l'EA,
+    pour que BE / MOD / CLOSE retrouvent leur signal et que les anciens messages ne soient pas re-executes.
+    items = [(msg_id, reply_to, texte, timestamp)] du plus ancien au plus recent."""
+    now = now or time.time()
+    fresh_sec = FRESH_SEC if fresh_sec is None else fresh_sec
+    sink = Path(tempfile.mkdtemp())
+    n = 0
+    for msg_id, reply_to, text, ts in items:
+        if now - ts <= fresh_sec:
+            continue
+        try:
+            process(db, sink, msg_id, reply_to, text, ts)
+            n += 1
+        except Exception:
+            log.exception("rebuild msg=%s", msg_id)
+    shutil.rmtree(sink, ignore_errors=True)
+    return n
+
+
+RESTORABLE = ("/stop", "/start", "/risk", "/auto", "/be", "/berr", "/widen")
+
+
+def restore_settings(db, texts):
+    """Rejoue tes anciennes commandes (Messages enregistres) pour retrouver pause / risque / BE+ / widen."""
+    sink = Path(tempfile.mkdtemp())
+    n = 0
+    for t in texts:
+        w = t.split()
+        if w and w[0].lower().split("@")[0] in RESTORABLE:
+            handle_control(db, sink, t)
+            n += 1
+    shutil.rmtree(sink, ignore_errors=True)
+    return n
+
+
+async def restore_state(client, db):
+    if db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0:
+        msgs = [m async for m in client.iter_messages(GROUP, limit=REBUILD_N)]
+        items = [(m.id, m.reply_to_msg_id, m.raw_text, m.date.timestamp()) for m in reversed(msgs)
+                 if (m.raw_text or "").strip()]
+        log.info("Base vide : %s messages rejoues pour reconstruire l'etat", rebuild_db(db, items))
+    if db.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 0:
+        msgs = [m async for m in client.iter_messages("me", limit=300)]
+        texts = [m.raw_text for m in reversed(msgs) if (m.raw_text or "").startswith("/")]
+        log.info("Reglages : %s commandes rejouees", restore_settings(db, texts))
+
+
+def setup_logging():
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    fh = RotatingFileHandler("gateway.log", maxBytes=2_000_000, backupCount=5, encoding="utf-8")
+    fh.setFormatter(fmt)
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+    logging.basicConfig(level=logging.INFO, handlers=[fh, sh])
+
+
+async def forward_events(client):
+    path = OUT_DIR / "events.log"
+    pos = path.stat().st_size if path.exists() else 0
+    while True:
+        await asyncio.sleep(5)
+        try:
+            if not path.exists():
+                continue
+            size = path.stat().st_size
+            if size < pos:
+                pos = 0
+            if size > pos:
+                with open(path, "rb") as f:
+                    f.seek(pos)
+                    data = f.read().decode("cp1252", errors="replace")
+                    pos = f.tell()
+                await client.send_message(REPORT_GROUP, "EA MT5 :\n" + data[-3500:])
+        except Exception as e:
+            log.warning("forward_events: %s", e)
+
+
+async def send_account(client):
+    d = read_account(OUT_DIR)
+    txt = format_account(d) if d else "Compte : aucune donnee (EA pas lance ou account.txt absent)."
+    await client.send_message(REPORT_GROUP, txt)
+
+
+async def report_account(client):
+    try:
+        await client.send_message(REPORT_GROUP, "Passerelle AlphaBot demarree.")
+    except Exception as e:
+        log.warning("message de demarrage: %s", e)
+    await asyncio.sleep(20)
+    while True:
+        try:
+            await send_account(client)
+        except Exception as e:
+            log.warning("report_account: %s", e)
+        await asyncio.sleep(ACCOUNT_REPORT_MIN * 60)
+
+
+async def main():
+    from telethon import TelegramClient, events
+    from telethon.sessions import StringSession
+    sess = os.environ.get("TG_SESSION")
+    client = TelegramClient(StringSession(sess) if sess else SESSION, API_ID, API_HASH,
+                            connection_retries=-1, retry_delay=5, auto_reconnect=True)
+    db = open_db(DB_PATH)
+
+    async def handle(m):
+        text = m.raw_text or ""
+        if not text.strip():
+            return
+        try:
+            process(db, OUT_DIR, m.id, m.reply_to_msg_id, text, m.date.timestamp())
+        except Exception:
+            log.exception("Erreur de traitement msg=%s", m.id)
+
+    @client.on(events.NewMessage(chats=GROUP))
+    async def _new(e):
+        await handle(e.message)
+
+    @client.on(events.MessageEdited(chats=GROUP))
+    async def _edit(e):
+        await handle(e.message)
+
+    @client.on(events.NewMessage(chats="me"))  # tes commandes : "Messages enregistres"
+    async def _ctl(e):
+        t = (e.raw_text or "").strip()
+        if not t.startswith("/"):
+            return
+        try:
+            if t.split()[0].lower().split("@")[0] == "/account":
+                await send_account(client)
+                return
+            r = handle_control(db, OUT_DIR, t)
+            if r:
+                await client.send_message("me", r)
+        except Exception:
+            log.exception("Erreur commande %s", t)
+
+    if sess:                                   # cloud (Render) : jamais de saisie interactive
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("TG_SESSION invalide ou expiree : regenere-la avec make_session.py")
+    else:
+        await client.start()
+    await client.get_dialogs()
+    try:
+        await client.catch_up()
+    except Exception as e:
+        log.warning("catch_up: %s", e)
+    await restore_state(client, db)
+    log.info("Passerelle active. Groupe=%s  Sortie=%s", GROUP, OUT_DIR)
+
+    async def poll():
+        while True:
+            try:
+                msgs = [m async for m in client.iter_messages(GROUP, limit=BACKLOG)]
+                for m in reversed(msgs):
+                    await handle(m)
+            except Exception as e:
+                log.warning("poll: %s", e)
+            await asyncio.sleep(POLL_SEC)
+
+    tasks = [asyncio.create_task(poll()), asyncio.create_task(report_account(client)),
+             asyncio.create_task(forward_reports(client)), asyncio.create_task(watch_unconsumed(client))]
+    if FORWARD_EA_EVENTS:
+        tasks.append(asyncio.create_task(forward_events(client)))
+    await client.run_until_disconnected()
+    for t in tasks:
+        t.cancel()
+
+
+# ============================== TESTS ==============================
+def selftest():
+    tmp = Path(tempfile.mkdtemp())
+    dbp, out = tmp / "t.db", tmp / "out"
+    db = open_db(dbp)
+    t0 = time.time()
+    n = lambda: len(list(out.glob("cmd_*.txt"))) if out.exists() else 0
+    res = []
+
+    def check(name, cond):
+        res.append(cond)
+        print(("PASS  " if cond else "FAIL  ") + name)
+
+    # NB : formats de messages SUPPOSES (a remplacer par de vrais messages AlphaBot)
+    BUY = "BUY XAUUSD\nEntree: 4700.50\nSL: 4695.00\nTP1: 4712.00\nTP2: 4720.00\nLot: 0.05\nRisque: 5$"
+    SELL = "SELL BTCUSD\nEntree: 95000\nSL: 95500\nTP: 94000\nLot: 0.02"
+    BUY2 = "BUY XAUUSD\nEntree: 4710.00\nSL: 4705.00\nTP: 4725.00\nLot: 0.05"
+
+    c = process(db, out, 100, None, BUY, t0)
+    check("1. Signal BUY normal", c and c["kind"] == "OPEN" and c["side"] == "BUY" and c["tp"] == 4712.0)
+    c = process(db, out, 101, None, SELL, t0 + 5)
+    check("2. Signal SELL normal", c and c["side"] == "SELL" and c["symbol"] == "BTCUSD")
+    before = n()
+    process(db, out, 102, None, BUY, t0 + 10)
+    check("3. Meme signal recu deux fois -> ignore", n() == before)
+    db.close()
+    db = open_db(dbp)  # "redemarrage"
+    process(db, out, 100, None, BUY, t0)
+    process(db, out, 103, None, BUY, t0 + 20)
+    check("4. Meme signal apres redemarrage -> ignore", n() == before)
+    c = process(db, out, 104, None, BUY2, t0 + 30)
+    check("5. Deux signaux differents sur le meme actif -> acceptes", c and c["kind"] == "OPEN")
+    c = process(db, out, 105, 100, "BE", t0 + 40)
+    check("6. BE sur reponse au signal -> cible correcte", c and c["kind"] == "BE" and c["signal_id"] == fp(100, fp("XAUUSD", "BUY", 4700.5, 4695.0, 4712.0)))
+    before = n()
+    process(db, out, 106, 100, "BE", t0 + 50)
+    check("7. BE recu deux fois -> ignore", n() == before)
+    c = process(db, out, 107, 100, "Modification SL: 4698.00", t0 + 60)
+    check("9. Modification de SL -> commande MOD", c and c["kind"] == "MOD" and c["sl"] == 4698.0)
+    before = n()
+    c = process(db, out, 108, None, "BE", t0 + 70)
+    check("+  BE sans reponse ni actif unique -> ignore (jamais de BE global)", n() == before and c is None)
+    c = process(db, out, 109, 101, "BE 94900.5", t0 + 80)
+    check("+  BE avec prix explicite", c and c["price"] == 94900.5)
+    # --- commandes Telegram ---
+    handle_control(db, out, "/stop")
+    before = n()
+    c = process(db, out, 200, None, "BUY EURUSD\nEntree: 1.1000\nSL: 1.0950\nTP: 1.1100", t0 + 100)
+    check("C1. /stop : signal non envoye", c is None and n() == before)
+    handle_control(db, out, "/start")
+    before = n()
+    process(db, out, 201, None, "BUY EURUSD\nEntree: 1.1000\nSL: 1.0950\nTP: 1.1100", t0 + 110)
+    check("C2. /start : signal saute pendant la pause n'entre pas apres coup", n() == before)
+    c = process(db, out, 202, None, "BUY GBPUSD\nEntree: 1.2700\nSL: 1.2650\nTP: 1.2800", t0 + 120)
+    check("C3. /start : nouveau signal accepte", c and c["kind"] == "OPEN")
+    handle_control(db, out, "/risk 50")
+    c = process(db, out, 203, None, "SELL GBPUSD\nEntree: 1.2700\nSL: 1.2750\nTP: 1.2600", t0 + 130)
+    check("C4. /risk 50 transmis a l'EA en $", c and c["risk_usd"] == 50.0 and c["sl_widen_pct"] == DEFAULT_WIDEN)
+    handle_control(db, out, "/auto")
+    c = process(db, out, 204, None, "BUY USDJPY\nEntree: 150.00\nSL: 149.50\nTP: 151.00", t0 + 140)
+    check("C5. /auto : plus de risque impose", c and c["risk_usd"] == 0.0)
+    check("C6. montant negatif refuse", "Usage" in handle_control(db, out, "/risk -5"))
+    handle_control(db, out, "/risk 1000")
+    check("C7. /risk 1000 accepte", "1000 $" in handle_control(db, out, "/status"))
+    (out).mkdir(parents=True, exist_ok=True)
+    (out / "account.txt").write_text(
+        f"ts={int(time.time())}\nlogin=123456\nserver=Exness-Real\ncurrency=USD\nbalance=10250.5\n"
+        "equity=10300.25\nprofit=49.75\nmargin_free=9800\nmargin_level=2100\npositions=1\n"
+        "pos=XAUUSD,BUY,0.05,49.75\n", encoding="ascii")
+    txt = format_account(read_account(out))
+    check("A1. rapport compte", "10,250.50 USD" in txt and "XAUUSD BUY 0.05" in txt and "ATTENTION" not in txt)
+    old = format_account(read_account(out), now=time.time() + 900)
+    check("A2. alerte si donnees perimees", "ATTENTION" in old)
+    rp = {"kind": "OPENED", "symbol": "XAUUSDm", "side": "BUY", "digits": "2", "signal_entry": "4700.50",
+          "fill": "4700.72", "sl": "4694.90", "tp": "4712.00", "sl_signal": "4695.00", "tp_signal": "4712.00",
+          "lot": "0.09", "risk": "52.38", "risk_target": "50.00", "spread": "0.22", "rr": "1.94",
+          "attempts": "2", "widen_pct": "5.0", "verified": "1"}
+    t = format_report(rp)
+    check("R1. rapport OPENED", "ACHAT" in t and "4700.72" in t and "52.38" in t and "élargi" in t and "vérifiés" in t)
+    png = tmp / "card.png"
+    ok = render_card(rp, png)
+    check("R2. image (ou Pillow absent)", (ok and png.exists() and png.stat().st_size > 5000) or not ok)
+    be = format_report({"kind": "BE_OK", "symbol": "XAUUSDm", "side": "BUY", "digits": "2",
+                        "old_sl": "4694.90", "new_sl": "4700.72", "open": "4700.72"})
+    check("R3. rapport BE+", "BE+ appliqué" in be and "4700.72" in be and "2 fois" in be)
+    sk = format_report({"kind": "SKIPPED", "reason": "SPREAD", "symbol": "EURUSDm", "side": "SELL", "spread": "0.00040", "digits": "5"})
+    check("R4. rapport signal annule", "NON pris" in sk and "Spread" in sk)
+    (out / "reports").mkdir(exist_ok=True)
+    (out / "reports" / "rep_x.txt").write_text("kind=BE_FAILED\nsymbol=XAUUSD\nnote=test\n", encoding="cp1252")
+    check("R5. lecture fichier rapport", "non appliqué" in format_report(read_kv(out / "reports" / "rep_x.txt")))
+    c = process(db, out, 300, None, "BUY AUDUSD\nEntree: 0.6600\nSL: 0.6550\nTP: 0.6700", t0 + 200)
+    check("R6. tolerance de risque transmise a l'EA", c and c["risk_tol"] == RISK_TOL)
+    handle_control(db, out, "/be 1.5")
+    process(db, out, 400, None, "BUY EURGBP\nEntree: 0.8500\nSL: 0.8450\nTP: 0.8600", t0 + 300)
+    c = process(db, out, 401, 400, "BE", t0 + 310)
+    check("B1. BE transmis avec le profit minimum", c and c["kind"] == "BE" and c["lock_usd"] == 1.5)
+    check("B2. /be negatif refuse", "Usage" in handle_control(db, out, "/be -1"))
+    fb = format_report({"kind": "BE_FALLBACK", "symbol": "EURGBPm", "side": "BUY", "digits": "5", "be_target": "0.85012", "new_sl": "0.84990"})
+    check("B3. message repli", "plus proche" in fb and "automatiquement" in fb)
+    # --- demarrage a froid (base vide) ---
+    db2 = open_db(tmp / "cold.db")
+    now = time.time()
+    S1 = "BUY NZDUSD\nEntree: 0.6000\nSL: 0.5950\nTP: 0.6100"
+    items = [(500, None, S1, now - 1000), (501, 500, "BE", now - 900),
+             (502, None, "SELL CADJPY\nEntree: 110.00\nSL: 110.50\nTP: 109.00", now - 20)]
+    cold_out = tmp / "cold_out"
+    n_rb = rebuild_db(db2, items, now=now)
+    check("F1. rebuild : rien envoye a l'EA", n_rb == 2 and not cold_out.exists())
+    check("F2. rebuild : le message tout frais est laisse au traitement normal",
+          db2.execute("SELECT COUNT(*) FROM signals WHERE msg_id=502").fetchone()[0] == 0)
+    c = process(db2, cold_out, 500, None, S1, now - 1000)
+    c2 = process(db2, cold_out, 501, 500, "BE", now - 900)
+    check("F3. anciens messages relus apres redemarrage -> ignores", c is None and c2 is None)
+    c = process(db2, cold_out, 502, None, items[2][2], now - 20)
+    check("F4. signal frais -> envoye", c and c["kind"] == "OPEN")
+    c = process(db2, cold_out, 503, 502, "BE", now)
+    check("F5. BE d'un signal vu pendant le rebuild ou apres -> trouve", c and c["kind"] == "BE")
+    db3 = open_db(tmp / "cold2.db")
+    restore_settings(db3, ["/stop", "/risk 80", "/be 2", "/status", "bonjour", "/widen 5"])
+    s = get_settings(db3)
+    check("F6. reglages restaures depuis Telegram", (not s["enabled"]) and s["risk"] == 80 and s["belock"] == 2 and s["widen"] == 5)
+    pg = format_report({"kind": "CTRL", "action": "PING", "ready": "1", "note": ""})
+    check("P1. ping EA pret", "joignable" in pg and "Prêt à trader" in pg)
+    pg = format_report({"kind": "CTRL", "action": "PING", "ready": "0", "note": "Algo Trading desactive dans MT5"})
+    check("P2. ping EA bloque", "BLOQUÉ" in pg and "Algo Trading" in pg)
+    nr = format_report({"kind": "SKIPPED", "reason": "NOT_READY", "note": "MT5 non connecte au serveur du broker", "symbol": "XAUUSD", "side": "BUY"})
+    check("P3. refus NOT_READY detaille", "bloqué" in nr and "non connecte" in nr)
+    before = n()
+    rp_ = handle_control(db, out, "/ping")
+    check("P4. /ping envoie une commande CTRL", "Ping" in rp_ and n() == before + 1)
+    handle_control(db, out, "/berr 2.5")
+    c = process(db, out, 600, None, "BUY EURCHF\nEntree: 0.9500\nSL: 0.9450\nTP: 0.9600", t0 + 400)
+    check("E1. OPEN transmet le BE auto (RR) et le profit minimum", c and c["be_rr"] == 2.5 and c["lock_usd"] == 1.5)
+    handle_control(db, out, "/berr 0")
+    c = process(db, out, 601, None, "BUY NZDCAD\nEntree: 0.8200\nSL: 0.8150\nTP: 0.8300", t0 + 410)
+    check("E2. /berr 0 desactive le BE auto", c and c["be_rr"] == 0.0)
+    check("E3. /berr hors limites refuse", "Usage" in handle_control(db, out, "/berr -1"))
+    check("E4. /status mentionne le BE auto", "BE auto" in handle_control(db, out, "/status"))
+    o = format_report({"kind": "OPENED", "symbol": "XAUUSDm", "side": "BUY", "digits": "2", "fill": "4700.7", "sl": "4695", "tp": "4712",
+                       "be_rr": "2.0", "be_trigger": "4712.10", "verified": "1"})
+    check("E5. rapport OPENED indique le BE auto", "RR2" in o and "4712.10" in o)
+    tr = format_report({"kind": "BE_TRIGGER", "symbol": "XAUUSDm", "side": "BUY", "digits": "2", "rr": "2.0", "price": "4712.15"})
+    check("E6. rapport declenchement RR", "RR2.0 atteint" in tr and "sans attendre" in tr)
+    ba = format_report({"kind": "BE_OK", "auto": "1", "symbol": "XAUUSDm", "side": "BUY", "digits": "2", "old_sl": "4695", "new_sl": "4702", "open": "4700.7"})
+    check("E7. BE_OK automatique", "BE automatique" in ba and "BE+ appliqué" in ba)
+    print("\nTests 8 (BE sur position cloturee) et 10 (coupure/reconnexion) : a faire sur Exness Demo.")
+    print("RESULTAT:", "TOUT OK" if all(res) else "ECHEC")
+    return all(res)
+
+
+
+# ============================== SERVEUR HTTP (EA <-> Render) ==============================
+import html
+import hmac
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+EA_TOKEN = os.environ.get("EA_TOKEN", "")
+NAME_RE = re.compile(r"^cmd_[A-Za-z0-9_.-]+\.txt$")
+MAX_POLL = 20
+STATE = {"last_poll": 0.0}
+LOOP = None
+LOGIN = {"client": None, "phone": "", "hash": "", "stage": "phone", "session": "", "error": ""}
+
+
+# --- connexion Telegram depuis un navigateur (pas d'ordinateur necessaire) ---
+async def login_prepare():
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    c = TelegramClient(StringSession(), API_ID, API_HASH)
+    await c.connect()
+    LOGIN["client"] = c
+
+
+async def login_send_code(phone):
+    r = await LOGIN["client"].send_code_request(phone)
+    LOGIN.update(phone=phone, hash=r.phone_code_hash, stage="code")
+
+
+async def login_sign_in(code, password):
+    from telethon.errors import SessionPasswordNeededError
+    c = LOGIN["client"]
+    try:
+        if LOGIN["stage"] == "password":
+            await c.sign_in(password=password)
+        else:
+            await c.sign_in(phone=LOGIN["phone"], code=code, phone_code_hash=LOGIN["hash"])
+    except SessionPasswordNeededError:
+        LOGIN["stage"] = "password"
+        return
+    LOGIN["session"] = c.session.save()
+    LOGIN["stage"] = "done"
+
+
+def login_page(key):
+    st, err, e = LOGIN["stage"], LOGIN["error"], html.escape
+    k = e(key, quote=True)
+    css = ("<style>body{font-family:sans-serif;max-width:430px;margin:20px auto;padding:0 14px;background:#0f172a;color:#f8fafc}"
+           "input,button,textarea{width:100%;box-sizing:border-box;font-size:18px;padding:12px;margin:8px 0;border-radius:8px;border:0}"
+           "button{background:#22c55e;font-weight:bold}.e{color:#fca5a5}textarea{height:200px;font-size:13px}a{color:#93c5fd}</style>")
+    out = ("<meta name=viewport content='width=device-width,initial-scale=1'>" + css +
+           "<h2>AlphaBot - connexion Telegram</h2>")
+    if err:
+        out += f"<p class=e>{e(err)}</p>"
+    hid = f"<input type=hidden name=key value='{k}'>"
+    if st == "phone":
+        out += (f"<form method=post>{hid}<p>Ton numéro Telegram (format international)</p>"
+                "<input name=phone type=tel placeholder='+33612345678' required><button>Recevoir le code</button></form>")
+    elif st == "code":
+        out += (f"<form method=post>{hid}<p>Code reçu dans l'appli Telegram (message de « Telegram »)</p>"
+                "<input name=code inputmode=numeric autocomplete=off required><button>Valider</button></form>"
+                f"<form method=post>{hid}<input type=hidden name=reset value=1><button style='background:#475569'>Recommencer</button></form>")
+    elif st == "password":
+        out += (f"<form method=post>{hid}<p>Mot de passe de vérification en deux étapes</p>"
+                "<input name=password type=password required><button>Valider</button></form>")
+    else:
+        out += ("<p>Connecté ✅ Copie cette valeur dans Render : Environment → <b>TG_SESSION</b>, "
+                "puis redéploie. Ne la partage jamais.</p>"
+                f"<textarea readonly onclick='this.select()'>{e(LOGIN['session'])}</textarea>")
+    return out
+
+
+def _run(coro):
+    return asyncio.run_coroutine_threadsafe(coro, LOOP).result(timeout=60)
+
+
+def _atomic_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body=b"", head=False, ctype="text/plain"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
+    def _key_ok(self, key):
+        return bool(EA_TOKEN) and hmac.compare_digest(key.encode(), EA_TOKEN.encode())
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(min(n, 65536)).decode("utf-8", "replace") if n else ""
+
+    def _login(self, method, u):
+        if os.environ.get("TG_SESSION") or LOGIN["client"] is None:
+            return self._send(404, "login indisponible (TG_SESSION deja definie, ou demarrage en cours : reessaie dans 30 s)")
+        form = {k: v[0] for k, v in parse_qs(self._body()).items()} if method == "POST" else {}
+        key = form.get("key") or (parse_qs(u.query).get("key") or [""])[0]
+        if not self._key_ok(key):
+            return self._send(401, "cle invalide")
+        if method == "POST":
+            try:
+                if form.get("reset"):
+                    LOGIN.update(stage="phone", error="")
+                elif LOGIN["stage"] == "phone" and form.get("phone"):
+                    _run(login_send_code(form["phone"].strip()))
+                elif LOGIN["stage"] == "code":
+                    _run(login_sign_in(form.get("code", "").strip(), ""))
+                elif LOGIN["stage"] == "password":
+                    _run(login_sign_in("", form.get("password", "")))
+                LOGIN["error"] = ""
+            except Exception as ex:
+                LOGIN["error"] = f"{type(ex).__name__}: {ex}"
+        return self._send(200, login_page(key), ctype="text/html")
+
+    def _route(self, method):
+        u = urlsplit(self.path)
+        head = method == "HEAD"
+        if u.path == "/health" and method in ("GET", "HEAD"):
+            age = time.time() - STATE["last_poll"] if STATE["last_poll"] else -1
+            return self._send(200, f"ok ea_poll_age={int(age)}s", head)
+        if u.path == "/login" and method in ("GET", "POST"):
+            return self._login(method, u)
+        if not self._key_ok(self.headers.get("X-Token", "")):
+            return self._send(401, "unauthorized", head)
+        out = OUT_DIR
+        if u.path == "/poll" and method == "GET":
+            STATE["last_poll"] = time.time()
+            blocks = []
+            for f in sorted(out.glob("cmd_*.txt"))[:MAX_POLL] if out.exists() else []:
+                try:
+                    blocks.append(f.read_text(encoding="ascii", errors="replace").strip() + f"\nfname={f.name}\n#END\n")
+                except OSError:
+                    continue
+            return self._send(200, "".join(blocks))
+        if u.path == "/ack" and method == "POST":
+            name = (parse_qs(u.query).get("name") or [""])[0]
+            if not NAME_RE.match(name):
+                return self._send(400, "bad name")
+            src = out / name
+            if src.exists():
+                (out / "done").mkdir(exist_ok=True)
+                os.replace(src, out / "done" / name)
+            return self._send(200, "ok")
+        if u.path == "/report" and method == "POST":
+            _atomic_write(out / "reports" / f"rep_{time.time_ns()}.txt", self._body().encode("cp1252", "replace"))
+            return self._send(200, "ok")
+        if u.path == "/account" and method == "POST":
+            text = self._body().rstrip() + f"\nts={int(time.time())}\n"      # l'heure du serveur fait foi
+            _atomic_write(out / "account.txt", text.encode("cp1252", "replace"))
+            return self._send(200, "ok")
+        return self._send(404, "not found", head)
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_HEAD(self):
+        self._route("HEAD")
+
+    def do_POST(self):
+        self._route("POST")
+
+
+def start_http(port):
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+async def supervisor():
+    global LOOP
+    LOOP = asyncio.get_running_loop()
+    if not (API_ID and API_HASH and EA_TOKEN):
+        log.error("Variables manquantes sur Render : API_ID, API_HASH, EA_TOKEN")
+        while True:
+            await asyncio.sleep(3600)
+    if not os.environ.get("TG_SESSION"):
+        log.warning("TG_SESSION absente : ouvre  https://<ton-service>.onrender.com/login?key=<EA_TOKEN>  pour te connecter.")
+        while True:
+            try:
+                await login_prepare()
+                break
+            except Exception:
+                log.exception("Connexion Telegram impossible (API_ID / API_HASH corrects ?), nouvel essai dans 30 s")
+                await asyncio.sleep(30)
+        while True:
+            await asyncio.sleep(3600)
+    while True:                      # relance automatique si la gateway plante
+        try:
+            await main()
+        except Exception:
+            log.exception("Crash gateway, relance dans 10 s")
+            await asyncio.sleep(10)
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        sys.exit(0 if selftest() else 1)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    start_http(int(os.environ.get("PORT", "10000")))
+    log.info("Serveur HTTP pret.")
+    try:
+        asyncio.run(supervisor())
+    except KeyboardInterrupt:
+        pass
+
