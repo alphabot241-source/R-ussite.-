@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
@@ -307,20 +308,20 @@ def format_report(r):
         return (f"🎯 RR{_n(r, 'rr', 1)} atteint sur {head} (prix {_px(r, 'price')}) → BE+ automatique en cours "
                 f"(sans attendre le bot)")
     if k == "BE_OK":
-        return (("🤖 BE automatique " if r.get("auto") == "1" else "") + f"🔒 BE+ appliqué sur {B} ✅\\n{head} | SL {_px(r, 'old_sl')} → {_px(r, 'new_sl')} "
-                f"(entrée {_px(r, 'open')})\\nProfit minimum garanti ≈ {_n(r, 'lock')} $ après frais "
-                f"(frais estimés {_n(r, 'fees')} $)\\nVérifié 2 fois (écriture + relecture)")
+        return (("🤖 BE automatique " if r.get("auto") == "1" else "") + f"🔒 BE+ appliqué sur {B} ✅\n{head} | SL {_px(r, 'old_sl')} → {_px(r, 'new_sl')} "
+                f"(entrée {_px(r, 'open')})\nProfit minimum garanti ≈ {_n(r, 'lock')} $ après frais "
+                f"(frais estimés {_n(r, 'fees')} $)\nVérifié 2 fois (écriture + relecture)")
     if k == "BE_ALREADY":
         return f"🔒 {head} : SL déjà au BE+ ou mieux ({_px(r, 'new_sl')}) sur {B} ✅"
     if k == "BE_FALLBACK":
-        return (f"🛡 {head} : BE+ ({_px(r, 'be_target')}) pas encore possible (prix trop proche / stops level).\\n"
-                f"SL placé au plus proche autorisé : {_px(r, 'new_sl')}.\\n"
+        return (f"🛡 {head} : BE+ ({_px(r, 'be_target')}) pas encore possible (prix trop proche / stops level).\n"
+                f"SL placé au plus proche autorisé : {_px(r, 'new_sl')}.\n"
                 "L'EA le remonte automatiquement au BE+ dès que c'est possible.")
     if k == "BE_CLOSED":
         return (f"✅ {head} clôturé au marché sur {B} : SL au BE+ impossible (stops level) mais profit net "
-                f"≥ minimum.\\nRésultat : {_n(r, 'profit')} $")
+                f"≥ minimum.\nRésultat : {_n(r, 'profit')} $")
     if k == "BE_PENDING":
-        return (f"⏳ BE+ en cours sur {head} : {r.get('note', '?')}.\\n"
+        return (f"⏳ BE+ en cours sur {head} : {r.get('note', '?')}.\n"
                 "L'EA réessaie chaque seconde en adaptant le niveau (aucune action de ta part).")
     if k == "BE_FAILED":
         return f"🚨 BE+ non appliqué sur {head} ({B}) : {r.get('note', '')}"
@@ -476,7 +477,9 @@ async def watch_unconsumed(client):
 CCY = {"USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD", "XAU", "XAG",
        "SGD", "MXN", "ZAR", "NOK", "SEK", "PLN", "TRY", "BTC", "ETH"}
 EXTRA = {"US30", "US500", "NAS100", "USTEC", "GER40", "DE30", "UK100", "SPX500", "JP225"}
-NUM = r"(\d+(?:[.,]\d+)?)"
+NUM = (r"(\d{1,3}(?:[ \u00a0\u202f\u2009']\d{3})+(?:[.,]\d+)?(?!\d)"   # 3 650.25
+       r"|\d{1,3}(?:,\d{3})+\.\d+"                                   # 3,650.25
+       r"|\d+(?:[.,]\d+)?)")
 SEP = r"[\s:=*\u279c>\u2192$@\-\u2013]*"
 OPT = r"(?:\([^)]*\))?"
 RE_SIDE = re.compile(r"\b(BUY|SELL|ACHAT|VENTE|LONG|SHORT)\b")
@@ -488,7 +491,7 @@ RE_CLOSE = re.compile(r"\b(CLOSE|CLOSED|CL[\u00d4O]TUR\w*|FERM\w*)\b")
 
 
 def to_f(s):
-    s = s.replace(" ", "")
+    s = re.sub(r"[\s']", "", s)
     if "," in s and "." in s:
         s = s.replace(",", "")
     else:
@@ -821,13 +824,15 @@ async def main():
     client = TelegramClient(StringSession(sess) if sess else SESSION, API_ID, API_HASH,
                             connection_retries=-1, retry_delay=5, auto_reconnect=True)
     db = open_db(DB_PATH)
+    seen = {}  # msg_id -> texte deja traite
 
     async def handle(m):
         text = m.raw_text or ""
-        if not text.strip():
+        if not text.strip() or seen.get(m.id) == text:
             return
         try:
             process(db, OUT_DIR, m.id, m.reply_to_msg_id, text, m.date.timestamp())
+            seen[m.id] = text
         except Exception:
             log.exception("Erreur de traitement msg=%s", m.id)
 
@@ -1135,7 +1140,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if not head:
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # navigateur ferme avant la fin
 
     def _key_ok(self, key):
         return bool(EA_TOKEN) and hmac.compare_digest(key.encode(), EA_TOKEN.encode())
@@ -1256,4 +1264,3 @@ if __name__ == "__main__":
         asyncio.run(supervisor())
     except KeyboardInterrupt:
         pass
-
