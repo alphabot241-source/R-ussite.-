@@ -279,6 +279,8 @@ def format_report(r):
     sd = {"BUY": "ACHAT", "SELL": "VENTE"}.get(side, side)
     head = f"{sym} {sd}".strip()
     B = BROKER_NAME
+    if k == "GW_NOTE":
+        return "⚠️ " + r.get("note", "").replace(" | ", "\n")
     if k == "OPENED":
         out = [f"{'🟢' if side == 'BUY' else '🔴'} {head} ouvert sur {B}",
                f"Entrée : {_px(r, 'fill')} (signal {_px(r, 'signal_entry')})",
@@ -426,7 +428,7 @@ def render_card(r, path):
 
 
 # ============================== IMAGES "TRADING" ==============================
-CARD_KINDS = {"OPENED", "RR_HIT", "TP_HIT", "SL_HIT", "BE_HIT"}
+CARD_KINDS = {"SIGNAL", "OPENED", "RR_HIT", "TP_HIT", "SL_HIT", "BE_HIT"}
 RESULT_CARDS = os.environ.get("RESULT_CARDS", "1") != "0"   # 0 = pas de carte issue des messages du bot (si l'EA envoie deja RR/TP/SL)
 
 
@@ -459,7 +461,8 @@ def _badge(r):
         n = f"{float(n):g}"
     except ValueError:
         pass
-    return {"OPENED": ("POSITION OUVERTE", "#38bdf8"),
+    return {"SIGNAL": ("SIGNAL REÇU", "#38bdf8"),
+            "OPENED": ("POSITION OUVERTE", "#38bdf8"),
             "RR_HIT": (f"RR{n} ATTEINT", "#f59e0b"),
             "TP_HIT": (f"TAKE PROFIT  {rs}".strip(), "#22c55e"),
             "SL_HIT": (f"STOP LOSS  {rs}".strip(), "#ef4444"),
@@ -614,6 +617,10 @@ def card_caption(r):
     rs = f" ({res:+.1f}R)" if res is not None else ""
     src = "signal AlphaBot" if r.get("src") == "bot" else BROKER_NAME
     lvl = f"Entrée {_px(r, 'entry')} · SL {_px(r, 'sl')} · TP {_px(r, 'tp')}"
+    if k == "SIGNAL":
+        lot = _fnum(r, "lot")
+        return (f"📡 Signal reçu — {head} {r.get('tf', '')} [{src}]\n{lvl}" + (f" · Lot {lot:g}" if lot else "")
+                + "\nTransmis à l'EA : réponse (ouvert / refusé + raison) dans le groupe.")
     if k == "RR_HIT":
         return f"🟡 RR{r.get('rr', '?')} atteint — {head} [{src}]\n{lvl}"
     if k == "TP_HIT":
@@ -631,6 +638,30 @@ def signal_meta(raw):
     setup = first.split("\u2014", 1)[1].strip() if "\u2014" in first else ""
     rk = re.search(r"risque\s*" + NUM, raw or "", re.I)
     return {"tf": tf.group(1) if tf else "", "setup": setup, "risk": to_f(rk.group(1)) if rk else 0.0}
+
+
+GW_NOTES = os.environ.get("GW_NOTES", "1") != "0"           # 0 = pas d'explications dans le groupe de rapports
+SIGNAL_CARDS = os.environ.get("SIGNAL_CARDS", "1") != "0"   # 0 = pas de carte image a la reception d'un signal
+
+
+def price_digits(*vals):
+    digs = max(len(f"{v:.6f}".rstrip("0").split(".")[1]) for v in vals)
+    e = vals[0]
+    return max(2, digs) if e >= 100 else max(digs, 4 if e < 10 else 3)
+
+
+def note_once(db, out_dir, msg_id, ts, key, text):
+    """Explication dans le groupe de rapports, une seule fois par message (jamais rejouee apres un redemarrage)."""
+    if not GW_NOTES:
+        return
+    eid = fp("NOTE", msg_id, key)
+    try:
+        db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (eid, "", "NOTE", msg_id, ts))
+        db.commit()
+    except sqlite3.IntegrityError:
+        return
+    clean = " | ".join(text.replace("\r", "").split("\n")).encode("cp1252", "ignore").decode("cp1252")
+    write_report(out_dir, {"kind": "GW_NOTE", "note": clean})
 
 
 def write_report(out_dir, rep):
@@ -675,10 +706,9 @@ def bot_result_card(db, out_dir, msg_id, T, ts, ev, n):
             continue                                             # deja signale pour ce signal
         db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (eid, row["signal_id"], ev, msg_id, ts))
         db.commit()
-        digs = max(len(f"{row[k]:.6f}".rstrip("0").split(".")[1]) for k in ("entry", "sl", "tp"))
         rr = re.search(r"\(\s*([+-]?\d+(?:[.,]\d+)?)\s*R\s*\)", T)
         rep = {"kind": ev, "src": "bot", "signal_id": row["signal_id"], "symbol": row["symbol"], "side": row["side"],
-               "digits": max(2, digs) if row["entry"] >= 100 else max(digs, 4 if row["entry"] < 10 else 3),
+               "digits": price_digits(row["entry"], row["sl"], row["tp"]),
                "entry": row["entry"], "sl": row["sl"], "tp": row["tp"], "lot": row["lot"], **signal_meta(row["raw"])}
         if n:
             rep["rr"] = n
@@ -747,8 +777,9 @@ async def watch_unconsumed(client):
 
 CCY = {"USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD", "XAU", "XAG",
        "SGD", "MXN", "ZAR", "NOK", "SEK", "PLN", "TRY", "BTC", "ETH"}
-EXTRA = {"US30", "US500", "NAS100", "USTEC", "GER40", "DE30", "UK100", "SPX500", "JP225",
-         "AUS200", "HK50", "FRA40", "ES35", "EU50", "STOXX50", "US2000"}
+EXTRA = {"US30", "US500", "US100", "NAS100", "USTEC", "GER40", "GER30", "DE30", "DE40", "UK100", "SPX500", "JP225",
+         "JPN225", "AUS200", "HK50", "FRA40", "ES35", "EU50", "STOXX50", "US2000", "DJ30", "USOIL", "UKOIL",
+         "XTIUSD", "XBRUSD", "XPTUSD", "XPDUSD", "GOLD", "SILVER"}
 EXTRA |= {x.strip().upper() for x in os.environ.get("EXTRA_SYMBOLS", "").split(",") if x.strip()}  # ajout sans toucher au code
 NUM = (r"(\d{1,3}(?:[ \u00a0\u202f\u2009']\d{3})+(?:[.,]\d+)?(?!\d)"   # 3 650.25
        r"|\d{1,3}(?:,\d{3})+\.\d+"                                   # 3,650.25
@@ -783,6 +814,42 @@ def _is_sym(t):
             or re.fullmatch(r"(BTC|ETH|SOL|XRP|LTC|BNB|DOGE|ADA)USD", t) is not None)
 
 
+STOP_TOK = {"BUY", "SELL", "ACHAT", "VENTE", "LONG", "SHORT", "QML", "BOS", "CHOCH", "CRT", "SMC", "FVG", "SIGNAL",
+            "SIGNALS", "MARCHE", "MARCH", "MARKET", "DIRECT", "LIMIT", "STOP", "ENTRY", "ENTREE", "NEW", "NOUVEAU", "PIN",
+            "BAR", "PINBAR", "AVALEMENT", "REACTION", "ACTION", "ENGULFING", "ORDRE", "ORDER", "TRADE", "SETUP", "ALERTE",
+            "ALERT", "SCALP", "SWING", "TEST", "VALIDE", "CONFIRME", "CONFIRMED", "PRISE", "POSITION", "OPEN", "LIVE",
+            "RR", "TP", "SL", "BE", "LOT", "LOTS", "RISQUE", "RISK", "ARME", "TOUCHE", "FIXE", "PRIX", "PRICE", "GAGNANT"}
+RE_TF = re.compile(r"(?:[MHDW]\d{1,2}|\d+[MHDW])")
+
+
+def base_symbol(tok):
+    """AUS200M -> AUS200 si on connait la base ; sinon le jeton tel quel (l'EA gere le suffixe broker)."""
+    if not _is_sym(tok) and len(tok) >= 5 and tok[-1] in "MZC" and _is_sym(tok[:-1]):
+        return tok[:-1]
+    return tok
+
+
+def generic_symbol(T):
+    """Symbole quelconque (indice, matiere, action...) lu dans la premiere ligne du message,
+    meme s'il n'est pas dans nos listes. Ignore les mots de strategie / timeframes."""
+    first = next((l for l in T.splitlines() if l.strip()), "")
+    cands = []
+    for tok in re.findall(r"[A-Z][A-Z0-9_.#]{2,13}", first):
+        tok = tok.strip("._#")
+        if len(tok) < 3 or tok in STOP_TOK or RE_TF.fullmatch(tok):
+            continue
+        cands.append(tok)
+    if not cands:
+        return None
+    for tok in cands:                     # on prefere un jeton avec chiffres (US30, AUS200, NAS100...)
+        if re.search(r"\d", tok) and re.search(r"[A-Z]", tok):
+            return base_symbol(tok)
+    for tok in cands:
+        if len(tok) >= 6:
+            return base_symbol(tok)
+    return base_symbol(cands[0])
+
+
 def find_symbol(T):
     """Renvoie le symbole de BASE (sans suffixe broker : GBPUSDm, XAUUSDz, EURUSD_m -> EURUSD)."""
     T2 = re.sub(r"\b([A-Z]{3})\s*/\s*([A-Z]{3,4})\b", r"\1\2", T)
@@ -792,6 +859,10 @@ def find_symbol(T):
             c = t[:len(t) - cut] if cut else t
             if len(c) >= 4 and _is_sym(c):
                 return c
+    # messages de resultat : "TP OK - SYMBOLE ACHAT" avec un symbole hors de nos listes
+    m = re.search(r"[\u2014\u2013:-]\s*([A-Z][A-Z0-9]{2,11})\s+(?:BUY|SELL|ACHAT|VENTE|LONG|SHORT)\b", T2)
+    if m and m.group(1) not in STOP_TOK and (re.search(r"\d", m.group(1)) or len(m.group(1)) == 6):
+        return base_symbol(m.group(1))
     return None
 
 
@@ -802,7 +873,7 @@ def find_side(T):
 
 def find_tps(T):
     tps = {}
-    for m in re.finditer(r"\bTP(\d)?\s*" + OPT + SEP + NUM, T):
+    for m in re.finditer(r"\bTP(\d)?(?!\d)\s*" + OPT + SEP + NUM, T):   # (?!\d) : "TP1 -" ne lit jamais le "1" comme prix
         idx = int(m.group(1)) if m.group(1) else len(tps) + 1
         tps.setdefault(idx, to_f(m.group(2)))
     if not tps:
@@ -811,24 +882,50 @@ def find_tps(T):
     return tps
 
 
-def parse_signal(T):
-    side, sym = find_side(T), find_symbol(T)
+ENTRY_LABEL = r"(?:ENTR[\u00c9E]E|ENTRY|PRICE|PRIX|@)"
+
+
+def parse_signal_ex(T):
+    """Renvoie (signal, "") ou (None, raison). Accepte QML ACHAT / VENTE / BUY / SELL, TP1 ou TP2 ou TP,
+    n'importe quel symbole (suffixe broker m, z... ou non), nombres avec espaces (3 646.80)."""
+    side = find_side(T)
     sl = find_num(r"(?:STOP\s*LOSS|\bSL\b)", T)
     tps = find_tps(T)
-    if not (side and sym and sl and tps):
-        return None
+    entry = find_num(ENTRY_LABEL, T) or 0.0
+    sym = find_symbol(T) or generic_symbol(T)
+    miss = []
+    if not side:
+        miss.append("sens introuvable (ACHAT / VENTE / BUY / SELL)")
+    if not sym:
+        miss.append("symbole non reconnu")
+    if not sl:
+        miss.append("SL introuvable")
+    if not tps:
+        miss.append("TP introuvable")
+    if entry <= 0:
+        miss.append("prix d'entree introuvable")
+    if miss:
+        return None, " ; ".join(miss)
     tp = tps.get(TP_PICK) or tps[min(tps)]
-    entry = find_num(r"(?:ENTR[\u00c9E]E|ENTRY|PRICE|PRIX|@)", T) or 0.0
     lot = find_num(r"\bLOTS?\b", T) or 0.0
     if LOT_CAP > 0 and lot > LOT_CAP:
         lot = LOT_CAP
-    if entry <= 0:  # sans prix d'entree = recap/stat, pas un signal
-        return None
     ok = (sl < entry < tp) if side == "BUY" else (tp < entry < sl)
     if not ok:
         log.warning("Signal incoherent ignore: %s %s e=%s sl=%s tp=%s", side, sym, entry, sl, tp)
-        return None
-    return {"symbol": sym, "side": side, "entry": entry, "sl": sl, "tp": tp, "lot": lot}
+        need = "SL < entree < TP" if side == "BUY" else "TP < entree < SL"
+        return None, f"prix incoherents pour un {'ACHAT' if side == 'BUY' else 'VENTE'} (il faut {need}) : entree {entry:g}, SL {sl:g}, TP {tp:g}"
+    return {"symbol": sym, "side": side, "entry": entry, "sl": sl, "tp": tp, "lot": lot}, ""
+
+
+def parse_signal(T):
+    return parse_signal_ex(T)[0]
+
+
+def signal_like(T):
+    """Le message ressemble a un signal d'entree (sens + entree + SL + TP) : s'il n'est pas compris, on le dit."""
+    return bool(find_side(T) and re.search(r"\b(?:SL|STOP\s*LOSS)\b", T) and re.search(r"\bTP\d?\b|TAKE\s*PROFIT", T)
+                and re.search(ENTRY_LABEL, T))
 
 
 def parse_be(T):
@@ -933,6 +1030,9 @@ def _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig):
                      (content, ts - DEDUP_WINDOW_H * 3600)).fetchone()
     if dup:
         log.info("DOUBLON ignore (meme contenu que %s) msg=%s", dup["signal_id"], msg_id)
+        note_once(db, out_dir, msg_id, ts, "DUP",
+                  f"Signal {sig['symbol']} {sig['side']} ignore (anti-doublon) | Meme contenu qu'un signal deja recu "
+                  f"il y a moins de {DEDUP_WINDOW_H} h. Change l'entree, le SL ou le TP pour un nouveau test.")
         return None
     sid = fp(msg_id, content)
     st = get_settings(db)
@@ -943,12 +1043,19 @@ def _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig):
     db.commit()
     if not st["enabled"]:
         log.info("PAUSE : signal %s %s memorise mais NON envoye (msg=%s)", sig["side"], sig["symbol"], msg_id)
+        note_once(db, out_dir, msg_id, ts, "PAUSE",
+                  f"Signal {sig['symbol']} {sig['side']} NON envoye a l'EA | Trading en PAUSE (/stop). Envoie /start pour reprendre.")
         return None
-    return emit(out_dir, {"id": sid, "kind": "OPEN", "signal_id": sid, "symbol": sig["symbol"],
+    cmd = emit(out_dir, {"id": sid, "kind": "OPEN", "signal_id": sid, "symbol": sig["symbol"],
                           "side": sig["side"], "entry": sig["entry"], "sl": sig["sl"],
                           "tp": sig["tp"], "lot": sig["lot"], "risk_usd": st["risk"], "be_rr": st["berr"], "lock_usd": st["belock"],
                           "sl_widen_pct": st["widen"], "max_retry": MAX_RETRY, "risk_tol": RISK_TOL,
                           "msg_id": msg_id, "ts": int(ts)})
+    if SIGNAL_CARDS:
+        write_report(out_dir, {"kind": "SIGNAL", "src": "bot", "signal_id": sid, "symbol": sig["symbol"], "side": sig["side"],
+                               "digits": price_digits(sig["entry"], sig["sl"], sig["tp"]), "entry": sig["entry"],
+                               "sl": sig["sl"], "tp": sig["tp"], "lot": sig["lot"], **signal_meta(text)})
+    return cmd
 
 
 def process(db, out_dir, msg_id, reply_to, text, ts):
@@ -970,14 +1077,20 @@ def process(db, out_dir, msg_id, reply_to, text, ts):
         return None
     if RE_RR_OK.search(T):
         return None
+    why = ""
     if reply_to and RE_MODIF.search(T):
         cmd = parse_mod(T)
         sig = None if cmd else parse_signal(T)
     else:
-        sig = parse_signal(T)
+        sig, why = parse_signal_ex(T)
         cmd = None
     if sig:
         return _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig)
+    if why and not reply_to and signal_like(T):     # ressemble a un signal mais pas compris : on le dit, jamais pris pour un BE
+        log.warning("SIGNAL NON COMPRIS msg=%s : %s", msg_id, why)
+        note_once(db, out_dir, msg_id, ts, "PARSE",
+                  f"Message NON pris comme signal | Raison : {why} | Texte : {text[:140].replace(chr(10), ' / ')}")
+        return None
     cmd = cmd or parse_be(T) or parse_mod(T) or parse_close(T)
     if not cmd:
         log.info("NON RECONNU msg=%s: %s", msg_id, text[:200].replace("\n", " | "))
@@ -1249,6 +1362,48 @@ def selftest():
     b1 = nrep()
     process(db, out, 955, None, "\U0001F534 SL \u274c \u2014 GBPUSD SELL (-1.0R)", t0 + 340)
     check("K6. resultat d'un signal inconnu -> rien", nrep() == b1)
+    # --- symboles quelconques, TP1/TP2, explications ---
+    def mk(sym, side, e, sl, tp, head="QML", tps="TP1"):
+        em = "\U0001F7E2" if side == "ACHAT" else "\U0001F534"
+        return f"{em} {sym} M5 \u2014 {head} {side} \u00b7 r\u00e9action PIN BAR\n\U0001F4CD Entr\u00e9e {e}\n\U0001F6E1 SL {sl}\n\U0001F3AF {tps} {tp} (RR fixe) \u00b7 RR 3.00\n\U0001F3AF TP2 \u2014\n\U0001F512 BE \u2192 RR2\n\U0001F4B0 Lot 1.5 \u00b7 risque 60 $"
+    c = process(db, out, 1000, None, mk("US30", "ACHAT", "44 100.5", "44 080.5", "44 160.5"), t0 + 400)
+    check("G1. US30 ACHAT QML -> OPEN", c and c["symbol"] == "US30" and c["side"] == "BUY" and c["tp"] == 44160.5)
+    c = process(db, out, 1001, None, mk("ABCD100", "VENTE", "2 000.50", "2 010.50", "1 970.50"), t0 + 410)
+    check("G2. symbole inconnu ABCD100 -> OPEN", c and c["symbol"] == "ABCD100" and c["side"] == "SELL")
+    c = process(db, out, 1002, None, mk("XAUUSDm", "VENTE", "3 650.10", "3 655.10", "3 635.10"), t0 + 420)
+    check("G3. XAUUSDm (suffixe m) -> XAUUSD", c and c["symbol"] == "XAUUSD")
+    c = process(db, out, 1003, None, mk("EURUSD", "ACHAT", "1.10000", "1.09900", "1.10300").replace("TP1 1.10300 (RR fixe)", "TP1 \u2014").replace("TP2 \u2014", "TP2 1.10300"), t0 + 430)
+    check("G4. TP1 vide, TP2 renseigne -> TP2 pris", c and c["tp"] == 1.103)
+    c = process(db, out, 1004, None, "\U0001F7E2 GBPUSD \u2014 ACHAT\nEntr\u00e9e 1.30000\nSL 1.29900\nTP 1.30300", t0 + 440)
+    check("G5. ACHAT seul (sans QML) -> OPEN", c and c["symbol"] == "GBPUSD" and c["side"] == "BUY")
+    c = process(db, out, 1005, None, "BUY AUDUSD\nEntry: 0.65000\nSL: 0.64900\nTP1: 0.65300\nTP2: 0.65600", t0 + 450)
+    check("G6. format anglais BUY + TP1/TP2 -> OPEN", c and c["symbol"] == "AUDUSD" and c["tp"] == 0.653)
+    before = n()
+    c = process(db, out, 1006, 1004, "\U0001F512 BE arm\u00e9 \u2014 GBPUSD BUY \u00b7 SL \u2192 entr\u00e9e", t0 + 460)
+    check("G7. message BE arme -> commande BE, pas pris pour un signal", c and c["kind"] == "BE")
+    nrep2 = lambda k: len([f for f in (rep_dir.glob("rep_gw_*.txt") if rep_dir.exists() else []) if f"kind={k}" in f.read_text(encoding="cp1252")])
+    check("S1. carte SIGNAL creee a la reception", nrep2("SIGNAL") >= 5)
+    nn = nrep2("GW_NOTE")
+    c = process(db, out, 1010, None, "\U0001F7E2 EURUSD M1 \u2014 QML ACHAT\n\U0001F4CD Entr\u00e9e \u2014\n\U0001F6E1 SL 1.0900\n\U0001F3AF TP1 1.1100", t0 + 470)
+    check("N1. entree illisible -> explication, aucune commande", c is None and nrep2("GW_NOTE") == nn + 1)
+    process(db, out, 1010, None, "\U0001F7E2 EURUSD M1 \u2014 QML ACHAT\n\U0001F4CD Entr\u00e9e \u2014\n\U0001F6E1 SL 1.0900\n\U0001F3AF TP1 1.1100", t0 + 471)
+    check("N2. meme message relu -> explication pas repetee", nrep2("GW_NOTE") == nn + 1)
+    c = process(db, out, 1011, None, mk("EURUSD", "ACHAT", "1.10000", "1.10100", "1.10300"), t0 + 480)
+    check("N3. SL du mauvais cote -> explication", c is None and nrep2("GW_NOTE") == nn + 2)
+    process(db, out, 1012, None, mk("EURUSD", "ACHAT", "1.20000", "1.19900", "1.20300"), t0 + 490)
+    process(db, out, 1013, None, mk("EURUSD", "ACHAT", "1.20000", "1.19900", "1.20300"), t0 + 491)
+    check("N4. doublon (autre message) -> explication", nrep2("GW_NOTE") == nn + 3)
+    handle_control(db, out, "/stop")
+    c = process(db, out, 1014, None, mk("EURUSD", "VENTE", "1.30000", "1.30100", "1.29700"), t0 + 500)
+    check("N5. pause -> explication, rien envoye", c is None and nrep2("GW_NOTE") == nn + 4)
+    handle_control(db, out, "/start")
+    process(db, out, 1020, None, "\U0001F7E1 RR1 \u2705 \u2014 ABCD100 SELL", t0 + 510)
+    check("N6. resultat sur symbole inconnu -> carte", nrep2("RR_HIT") >= 2)
+    rr = [read_kv(f) for f in sorted(rep_dir.glob("rep_gw_*.txt"))]
+    sg = [x for x in rr if x["kind"] == "SIGNAL"][-1]
+    check("N7. rendu image d'un signal", render_trade_card(sg, tmp / "sg.png") and (tmp / "sg.png").stat().st_size > 5000)
+    nt = [x for x in rr if x["kind"] == "GW_NOTE" and "Raison" in x.get("note", "")][0]
+    check("N8. texte de l'explication lisible", "Raison" in format_report(nt) and "\n" in format_report(nt))
     # --- commandes Telegram ---
     handle_control(db, out, "/stop")
     before = n()
