@@ -37,7 +37,7 @@ LOT_CAP = float(os.environ.get("LOT_CAP") or 0)   # >0 : plafonne le lot du sign
 FOLLOW_BOT_RISK = os.environ.get("FOLLOW_BOT_RISK", "1") != "0"   # le risque ($) ecrit dans le signal du bot prime sur /risk
 RISK_CAP = float(os.environ.get("RISK_CAP") or 0)                # >0 : plafond de securite en $ par trade, quoi que dise le bot
 FIRE = os.environ.get("FIRE", "\U0001F525")                       # emoji anime envoye en reponse apres un TP
-DUP_NOTES = os.environ.get("DUP_NOTES", "0") == "1"   # 1 = explique aussi chaque doublon dans le groupe
+DUP_NOTES = os.environ.get("DUP_NOTES", "1") == "1"   # 1 = explique dans le groupe chaque doublon / refus (0 = silence)
 DEDUP_WINDOW_H = 24      # meme contenu de signal dans cette fenetre = doublon
 TP_PICK = 1              # si le signal contient TP1/TP2/TP3 : lequel envoyer a l'EA
 POLL_SEC = 45            # filet de securite : relit les derniers messages (reconnexion)
@@ -56,9 +56,9 @@ FORWARD_EA_EVENTS = False    # ancien journal events.log (remplace par les rappo
 # --- Garde-fous anti-rafale (ne plus jamais ouvrir 10 trades du meme setup) ---
 CLUSTER_MIN = 30         # fenetre (min) : meme symbole + meme sens deja suivi = pas de 2e entree
 CLUSTER_PCT = 0.15       # ecart d'entree (%) en dessous duquel c'est le "meme setup"
-MAX_OPEN_PER_SYMBOL = 1  # nb max de signaux actifs par symbole (tous sens)
-MAX_OPEN_TOTAL = 5       # nb max de signaux actifs au total
-BURST_N = 3              # si BURST_N entrees ou plus en BURST_SEC secondes => coupe-circuit /stop automatique
+MAX_OPEN_PER_SYMBOL = 10  # nb max de signaux actifs par symbole (tous sens)
+MAX_OPEN_TOTAL = 240       # nb max de signaux actifs au total
+BURST_N = 9999              # si BURST_N entrees ou plus en BURST_SEC secondes => coupe-circuit /stop automatique
 BURST_SEC = 120
 # ====================================================================
 
@@ -765,6 +765,21 @@ def set_rmsg(db, sid, mid):
         set_setting(db, "rm:" + sid, mid)
 
 
+async def bot_photo(client, db, sid):
+    """Image (avec bougies) jointe au signal d'origine, ou None."""
+    row = db.execute("SELECT msg_id FROM signals WHERE signal_id=?", (sid,)).fetchone() if db and sid else None
+    if not row:
+        return None
+    if row["msg_id"] in BOT_MEDIA:
+        return BOT_MEDIA[row["msg_id"]]
+    try:
+        msg = await client.get_messages(GROUP, ids=row["msg_id"])
+        return getattr(msg, "photo", None)
+    except Exception as e:
+        log.warning("bot_photo: %s", e)
+        return None
+
+
 async def forward_reports(client, db=None):
     rdir = OUT_DIR / "reports"
     while True:
@@ -791,8 +806,12 @@ async def forward_reports(client, db=None):
                         text += f"\nSolde du compte : {_n(r, 'balance')} {r.get('currency', '')}".rstrip()
                     media = BOT_MEDIA.get(int(r["msg_id"])) if str(r.get("msg_id", "")).isdigit() else None
                     m = None
-                    if media is not None and kind == "SIGNAL":
-                        m = await client.send_file(REPORT_GROUP, media, caption=text)    # meme image que le bot
+                    if kind in CARD_KINDS and not _bars(r):        # pas de bougies cote EA : on reprend l'image du bot
+                        media = media or await bot_photo(client, db, sid or r.get("signal_id"))
+                    if media is not None and kind in CARD_KINDS and (kind == "SIGNAL" or not _bars(r)):
+                        if kind == "OPENED":
+                            text = format_report(r)
+                        m = await client.send_file(REPORT_GROUP, media, caption=text, reply_to=reply)
                     elif kind in CARD_KINDS:
                         png = Path(tempfile.gettempdir()) / (f.stem + ".png")
                         if render_trade_card(r, png) or (kind == "OPENED" and render_card(r, png)):
@@ -990,7 +1009,7 @@ def parse_signal(T):
 def signal_like(T):
     """Le message ressemble a un signal d'entree (sens + entree + SL + TP) : s'il n'est pas compris, on le dit."""
     return bool(find_side(T) and re.search(r"\b(?:SL|STOP\s*LOSS)\b", T) and re.search(r"\bTP\d?\b|TAKE\s*PROFIT", T)
-                and re.search(ENTRY_LABEL, T))
+                )
 
 
 def parse_be(T):
@@ -1017,7 +1036,13 @@ def parse_close(T):
 
 
 # ============================== COEUR ==============================
+# Noms utilises par le bot -> noms Exness (le suffixe m / z reste gere par l'EA)
+BROKER_SYMBOLS = {"NAS100": "USTEC", "US100": "USTEC", "SPX500": "US500", "GER40": "DE30", "DE40": "DE30", "GER30": "DE30", "FRA40": "FR40"}
+
+
 def emit(out_dir, cmd):
+    if cmd.get("symbol") in BROKER_SYMBOLS:
+        cmd = {**cmd, "symbol": BROKER_SYMBOLS[cmd["symbol"]]}
     out_dir.mkdir(parents=True, exist_ok=True)
     name = f"cmd_{time.time_ns() // 1_000_000:013d}_{cmd['id']}.txt"
     tmp = out_dir / (name + ".tmp")
@@ -1071,7 +1096,7 @@ def resolve_target(db, reply_to, T, ts):
 
 def entry_guard(db, out_dir, sig, ts):
     """Renvoie un texte (raison du refus) ou None si l'entree est autorisee. Applique aussi le coupe-circuit."""
-    act = "status NOT IN ('CLOSED','SKIPPED')"
+    act = "status NOT IN ('CLOSED','SKIPPED','HIST')"   # HIST = historique relu au demarrage
     for r in db.execute(f"SELECT signal_id, entry FROM signals WHERE symbol=? AND side=? AND {act} AND ts>?",
                         (sig["symbol"], sig["side"], ts - CLUSTER_MIN * 60)):
         if r["entry"] and abs(sig["entry"] - r["entry"]) / r["entry"] * 100 <= CLUSTER_PCT:
@@ -1240,7 +1265,7 @@ def process(db, out_dir, msg_id, reply_to, text, ts):
         cmd = None
     if sig:
         return _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig)
-    if why and not reply_to and signal_like(T):     # ressemble a un signal mais pas compris : on le dit, jamais pris pour un BE
+    if why and signal_like(T):     # ressemble a un signal mais pas compris : on le dit, jamais pris pour un BE
         log.warning("SIGNAL NON COMPRIS msg=%s : %s", msg_id, why)
         note_once(db, out_dir, msg_id, ts, "PARSE",
                   f"Message NON pris comme signal | Raison : {why} | Texte : {text[:140].replace(chr(10), ' / ')}")
@@ -1286,6 +1311,9 @@ def rebuild_db(db, items, now=None, fresh_sec=None):
             n += 1
         except Exception:
             log.exception("rebuild msg=%s", msg_id)
+    # les anciens signaux ne doivent pas remplir les limites (BE / CLOSE les retrouvent quand meme)
+    db.execute("UPDATE signals SET status='HIST' WHERE status='RECEIVED' AND ts<=?", (now - fresh_sec,))
+    db.commit()
     shutil.rmtree(sink, ignore_errors=True)
     return n
 
