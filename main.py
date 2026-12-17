@@ -33,6 +33,7 @@ _od = os.environ.get("ALPHABOT_DIR") or ("/tmp/alphabot" if os.environ.get("REND
 OUT_DIR = Path(_od) if _od else Path(os.environ.get("APPDATA", ".")) / "MetaQuotes" / "Terminal" / "Common" / "Files" / "alphabot"
 DB_PATH = os.environ.get("DB_PATH") or ("/tmp/gateway.db" if os.environ.get("RENDER") else "gateway.db")
 
+LOT_CAP = float(os.environ.get("LOT_CAP") or 0)   # >0 : plafonne le lot du signal (tests Demo)
 DEDUP_WINDOW_H = 24      # meme contenu de signal dans cette fenetre = doublon
 TP_PICK = 1              # si le signal contient TP1/TP2/TP3 : lequel envoyer a l'EA
 POLL_SEC = 45            # filet de securite : relit les derniers messages (reconnexion)
@@ -243,7 +244,10 @@ def read_kv(path):
     for line in Path(path).read_text(encoding="cp1252", errors="replace").splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            d[k.strip()] = v.strip()
+            if k.strip() == "bar":
+                d.setdefault("bars", []).append(v.strip())
+            else:
+                d[k.strip()] = v.strip()
     return d
 
 
@@ -421,6 +425,271 @@ def render_card(r, path):
         return False
 
 
+# ============================== IMAGES "TRADING" ==============================
+CARD_KINDS = {"OPENED", "RR_HIT", "TP_HIT", "SL_HIT", "BE_HIT"}
+RESULT_CARDS = os.environ.get("RESULT_CARDS", "1") != "0"   # 0 = pas de carte issue des messages du bot (si l'EA envoie deja RR/TP/SL)
+
+
+def _fnum(r, *keys):
+    for k in keys:
+        try:
+            if r.get(k) not in (None, ""):
+                return float(r[k])
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _bars(r):
+    out = []
+    for b in r.get("bars", []) or []:
+        try:
+            o, h, l, c = (float(x) for x in b.split(","))
+            out.append((o, h, l, c))
+        except ValueError:
+            pass
+    return out[-60:]
+
+
+def _badge(r):
+    k, n = r.get("kind", ""), r.get("rr", "")
+    res = _fnum(r, "result_r")
+    rs = f"{res:+.1f}R" if res is not None else ""
+    try:
+        n = f"{float(n):g}"
+    except ValueError:
+        pass
+    return {"OPENED": ("POSITION OUVERTE", "#38bdf8"),
+            "RR_HIT": (f"RR{n} ATTEINT", "#f59e0b"),
+            "TP_HIT": (f"TAKE PROFIT  {rs}".strip(), "#22c55e"),
+            "SL_HIT": (f"STOP LOSS  {rs}".strip(), "#ef4444"),
+            "BE_HIT": (f"BREAK-EVEN  {rs}".strip(), "#94a3b8")}.get(k, (k, "#94a3b8"))
+
+
+def render_trade_card(r, path):
+    """Image style plateforme de trading : bougies (si l'EA les fournit), zones gain/perte,
+    niveaux Entree / SL / RR1 / RR2 / TP avec etiquettes de prix. False si Pillow absent ou erreur."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return False
+    try:
+        entry, sl, tp = _fnum(r, "fill", "entry"), _fnum(r, "sl"), _fnum(r, "tp")
+        if None in (entry, sl, tp) or entry == sl:
+            return False
+        buy = r.get("side") == "BUY"
+        sgn = 1 if buy else -1
+        try:
+            dg = int(r.get("digits", 2))
+        except ValueError:
+            dg = 2
+        fmt = lambda v: f"{v:,.{dg}f}".replace(",", " ")
+        risk = abs(entry - sl)
+        tp_rr = abs(tp - entry) / risk
+        kind = r.get("kind", "")
+        rr_hit = 0
+        try:
+            rr_hit = int(float(r.get("rr", 0))) if kind == "RR_HIT" else (99 if kind == "TP_HIT" else int(float(r.get("reached", 0))))
+        except ValueError:
+            pass
+        BG, PANEL, GRID, TXT, MUT = "#0b1220", "#111a2e", "#1e293b", "#e2e8f0", "#8b9ab3"
+        GRN, RED, AMB = "#22c55e", "#ef4444", "#f59e0b"
+        W, H = 1200, 790
+        img = Image.new("RGB", (W, H), BG)
+        d = ImageDraw.Draw(img)
+        side_col = GRN if buy else RED
+        # ---- en-tete
+        d.rounded_rectangle([40, 26, 190, 80], 12, fill=side_col)
+        f28 = _font(28, True)
+        t = "ACHAT" if buy else "VENTE"
+        d.text((115 - d.textlength(t, font=f28) / 2, 38), t, font=f28, fill=BG)
+        d.text((212, 18), r.get("symbol", ""), font=_font(46, True), fill=TXT)
+        sub = " · ".join(x for x in (r.get("tf", ""), (r.get("setup", "") or "")[:44]) if x)
+        if sub:
+            d.text((214, 72), sub, font=_font(22), fill=MUT)
+        label, col = _badge(r)
+        fb = _font(30, True)
+        bw = d.textlength(label, font=fb) + 56
+        d.rounded_rectangle([W - 40 - bw, 24, W - 40, 80], 28, fill=col)
+        d.text((W - 40 - bw + 28, 35), label, font=fb, fill=BG)
+        src = "COMPTE " + BROKER_NAME.upper() if r.get("src") != "bot" else "SIGNAL ALPHABOT"
+        fs = _font(18, True)
+        d.text((W - 40 - d.textlength(src, font=fs), 90), src, font=fs, fill=MUT)
+        # ---- zone graphique
+        px0, px1, top, bot = 40, 925, 130, 640
+        d.rounded_rectangle([px0 - 10, top - 14, W - 28, bot + 14], 16, fill=PANEL)
+        levels = [(tp, "TP", GRN, rr_hit >= 99), (entry, "ENTRÉE", "#e2e8f0", True), (sl, "SL", RED, kind == "SL_HIT")]
+        for n in (1, 2, 3, 4):
+            if n * risk < abs(tp - entry) - risk * 0.05:
+                levels.append((entry + sgn * n * risk, f"RR{n}", AMB, rr_hit >= n))
+        bars = _bars(r)
+        vals = [v for v, *_ in levels] + [x for b in bars for x in (b[1], b[2])]
+        hi, lo = max(vals), min(vals)
+        pad = (hi - lo) * 0.08 or 1.0
+        hi, lo = hi + pad, lo - pad
+        Y = lambda v: top + (hi - v) / (hi - lo) * (bot - top)
+        for i in range(1, 6):                                   # grille
+            yy = top + i * (bot - top) / 6
+            d.line([px0, yy, px1, yy], fill=GRID, width=1)
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))            # zones gain / perte translucides
+        od = ImageDraw.Draw(ov)
+        od.rectangle([px0, min(Y(tp), Y(entry)), px1, max(Y(tp), Y(entry))], fill=(34, 197, 94, 46))
+        od.rectangle([px0, min(Y(sl), Y(entry)), px1, max(Y(sl), Y(entry))], fill=(239, 68, 68, 46))
+        img = Image.alpha_composite(img.convert("RGBA"), ov).convert("RGB")
+        d = ImageDraw.Draw(img)
+        if bars:                                                # bougies
+            slot = (px1 - px0 - 30) / len(bars)
+            bw2 = max(2.0, slot * 0.62)
+            for i, (o, h, l, c) in enumerate(bars):
+                x = px0 + 15 + slot * (i + 0.5)
+                cc = GRN if c >= o else RED
+                d.line([x, Y(h), x, Y(l)], fill=cc, width=2)
+                y1, y2 = sorted((Y(o), Y(c)))
+                d.rectangle([x - bw2 / 2, y1, x + bw2 / 2, max(y2, y1 + 2)], fill=cc)
+        else:                                                   # sans bougies : fleche d'entree style "position"
+            ax, ay = px0 + 50, Y(entry)
+            tri = [(ax, ay - 16), (ax - 14, ay + 6), (ax + 14, ay + 6)] if buy else [(ax, ay + 16), (ax - 14, ay - 6), (ax + 14, ay - 6)]
+            d.polygon(tri, fill=side_col)
+        # ---- niveaux + etiquettes (anti-chevauchement)
+        levels.sort(key=lambda x: Y(x[0]))
+        ys, last = [], -99
+        for v, *_ in levels:
+            yy = max(Y(v), last + 38)
+            ys.append(yy)
+            last = yy
+        fl = _font(20, True)
+        for (v, lab, c, done), py in zip(levels, ys):
+            y0 = Y(v)
+            solid = lab in ("TP", "ENTRÉE", "SL") or done
+            if solid:
+                d.line([px0, y0, px1, y0], fill=c, width=3)
+            else:
+                for xx in range(px0, px1, 22):
+                    d.line([xx, y0, xx + 11, y0], fill=c, width=2)
+            d.line([px1, y0, 941, py], fill=c, width=2)
+            d.rounded_rectangle([941, py - 17, W - 38, py + 17], 9, fill=c)
+            d.text((951, py - 14), f"{lab} {fmt(v)}", font=fl, fill=BG)
+            if done and lab != "ENTRÉE":                        # pastille "atteint"
+                cx = px1 - 36
+                d.ellipse([cx - 14, y0 - 14, cx + 14, y0 + 14], fill=c)
+                d.line([cx - 7, y0, cx - 2, y0 + 6, cx + 8, y0 - 6], fill=BG, width=4)
+            if lab == "SL" and kind == "SL_HIT":
+                cx = px1 - 36
+                d.line([cx - 6, y0 - 6, cx + 6, y0 + 6], fill=BG, width=4)
+                d.line([cx - 6, y0 + 6, cx + 6, y0 - 6], fill=BG, width=4)
+            if lab == "ENTRÉE" and kind == "BE_HIT":
+                cx = px1 - 36
+                d.ellipse([cx - 14, y0 - 14, cx + 14, y0 + 14], fill=c)
+                d.line([cx - 7, y0, cx + 7, y0], fill=BG, width=4)
+        # ---- bandeau de chiffres
+        res = _fnum(r, "result_r")
+        boxes = [("ENTRÉE", fmt(entry), TXT), ("STOP LOSS", fmt(sl), RED), ("TAKE PROFIT", fmt(tp), GRN)]
+        lot = _fnum(r, "lot")
+        boxes.append(("LOT", f"{lot:g}" if lot else "—", TXT))
+        if kind in ("TP_HIT", "SL_HIT", "BE_HIT") and res is not None:
+            boxes.append(("RÉSULTAT", f"{res:+.1f} R", GRN if res > 0 else (RED if res < 0 else MUT)))
+        else:
+            boxes.append(("RISQUE / GAIN", f"1 : {tp_rr:.1f}", AMB))
+        bwid, gap = (W - 80 - 4 * 14) / 5, 14
+        for i, (lab, val, c) in enumerate(boxes):
+            x = 40 + i * (bwid + gap)
+            d.rounded_rectangle([x, 672, x + bwid, 748], 14, fill=PANEL)
+            d.text((x + 16, 680), lab, font=_font(17, True), fill=MUT)
+            d.text((x + 16, 706), val, font=_font(31, True), fill=c)
+        d.text((40, 760), "AlphaBot Gateway", font=_font(16), fill=MUT)
+        ts = time.strftime("%d/%m/%Y %H:%M UTC", time.gmtime())
+        d.text((W - 40 - d.textlength(ts, font=_font(16)), 760), ts, font=_font(16), fill=MUT)
+        img.save(path)
+        return True
+    except Exception as e:
+        log.warning("render_trade_card: %s", e)
+        return False
+
+
+def card_caption(r):
+    k = r.get("kind", "")
+    sym, side = r.get("symbol", "?"), {"BUY": "ACHAT", "SELL": "VENTE"}.get(r.get("side", ""), r.get("side", ""))
+    head = f"{sym} {side}".strip()
+    res = _fnum(r, "result_r")
+    rs = f" ({res:+.1f}R)" if res is not None else ""
+    src = "signal AlphaBot" if r.get("src") == "bot" else BROKER_NAME
+    lvl = f"Entrée {_px(r, 'entry')} · SL {_px(r, 'sl')} · TP {_px(r, 'tp')}"
+    if k == "RR_HIT":
+        return f"🟡 RR{r.get('rr', '?')} atteint — {head} [{src}]\n{lvl}"
+    if k == "TP_HIT":
+        return f"🎯 TP touché — {head}{rs} [{src}]\n{lvl}"
+    if k == "SL_HIT":
+        return f"🔴 SL touché — {head}{rs} [{src}]\n{lvl}"
+    if k == "BE_HIT":
+        return f"🟰 BE touché — {head}{rs} [{src}]\n{lvl}"
+    return None
+
+
+def signal_meta(raw):
+    first = (raw or "").strip().splitlines()[0] if (raw or "").strip() else ""
+    tf = re.search(r"\b([MHD]\d{1,2}|W1)\b", first)
+    setup = first.split("\u2014", 1)[1].strip() if "\u2014" in first else ""
+    rk = re.search(r"risque\s*" + NUM, raw or "", re.I)
+    return {"tf": tf.group(1) if tf else "", "setup": setup, "risk": to_f(rk.group(1)) if rk else 0.0}
+
+
+def write_report(out_dir, rep):
+    rd = Path(out_dir) / "reports"
+    rd.mkdir(parents=True, exist_ok=True)
+    name = f"rep_gw_{time.time_ns():019d}_{fp(rep.get('signal_id', ''), rep.get('kind', ''), rep.get('rr', ''), time.time_ns())[:6]}.txt"
+    tmp = rd / (name + ".tmp")
+    tmp.write_text("\n".join(f"{k}={v}" for k, v in rep.items()) + "\n", encoding="cp1252", errors="replace")
+    os.replace(tmp, rd / name)
+
+
+def result_event(T):
+    m = re.search(r"\bRR(\d)\s*\u2705", T)
+    if m:
+        return "RR_HIT", int(m.group(1))
+    if re.search(r"\bTP\s*\u2705", T):
+        return "TP_HIT", None
+    if re.search(r"\bSL\s*\u274c", T):
+        return "SL_HIT", None
+    if "BE TOUCH" in T:
+        return "BE_HIT", None
+    return None, None
+
+
+def bot_result_card(db, out_dir, msg_id, T, ts, ev, n):
+    """Message de resultat d'AlphaBot (RR1 / RR2 / TP / SL / BE) -> carte image dans le groupe de rapports."""
+    if not RESULT_CARDS:
+        return
+    sym, sd = find_symbol(T), find_side(T)
+    if not sym:
+        return
+    if db.execute("SELECT 1 FROM events WHERE msg_id=? AND kind=?", (msg_id, ev)).fetchone():
+        return                                                   # meme message relu (redemarrage / poll) : deja traite
+    q = "SELECT * FROM signals WHERE symbol=? AND status NOT IN ('CLOSED','SKIPPED') AND ts>?"
+    a = [sym, ts - 48 * 3600]
+    if sd:
+        q += " AND side=?"
+        a.append(sd)
+    for row in db.execute(q + " ORDER BY ts ASC", a).fetchall():
+        eid = fp("CARD", row["signal_id"], ev, n or 0)
+        if db.execute("SELECT 1 FROM events WHERE event_id=?", (eid,)).fetchone():
+            continue                                             # deja signale pour ce signal
+        db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (eid, row["signal_id"], ev, msg_id, ts))
+        db.commit()
+        digs = max(len(f"{row[k]:.6f}".rstrip("0").split(".")[1]) for k in ("entry", "sl", "tp"))
+        rr = re.search(r"\(\s*([+-]?\d+(?:[.,]\d+)?)\s*R\s*\)", T)
+        rep = {"kind": ev, "src": "bot", "signal_id": row["signal_id"], "symbol": row["symbol"], "side": row["side"],
+               "digits": max(2, digs) if row["entry"] >= 100 else max(digs, 4 if row["entry"] < 10 else 3),
+               "entry": row["entry"], "sl": row["sl"], "tp": row["tp"], "lot": row["lot"], **signal_meta(row["raw"])}
+        if n:
+            rep["rr"] = n
+        if rr:
+            rep["result_r"] = to_f(rr.group(1))
+        elif ev == "BE_HIT":
+            rep["result_r"] = 0.0
+        write_report(out_dir, rep)
+        return
+
+
 async def forward_reports(client):
     rdir = OUT_DIR / "reports"
     while True:
@@ -430,11 +699,13 @@ async def forward_reports(client):
             for f in files:
                 try:
                     r = read_kv(f)
-                    text = format_report(r)
+                    text = card_caption(r) or format_report(r)
                     sent = False
-                    if r.get("kind") == "OPENED":
+                    if r.get("kind") in CARD_KINDS:
                         png = Path(tempfile.gettempdir()) / (f.stem + ".png")
-                        if render_card(r, png):
+                        if render_trade_card(r, png) or (r.get("kind") == "OPENED" and render_card(r, png)):
+                            if r.get("kind") == "OPENED":
+                                text = format_report(r)
                             await client.send_file(REPORT_GROUP, str(png), caption=text)
                             sent = True
                             png.unlink(missing_ok=True)
@@ -476,7 +747,9 @@ async def watch_unconsumed(client):
 
 CCY = {"USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD", "XAU", "XAG",
        "SGD", "MXN", "ZAR", "NOK", "SEK", "PLN", "TRY", "BTC", "ETH"}
-EXTRA = {"US30", "US500", "NAS100", "USTEC", "GER40", "DE30", "UK100", "SPX500", "JP225"}
+EXTRA = {"US30", "US500", "NAS100", "USTEC", "GER40", "DE30", "UK100", "SPX500", "JP225",
+         "AUS200", "HK50", "FRA40", "ES35", "EU50", "STOXX50", "US2000"}
+EXTRA |= {x.strip().upper() for x in os.environ.get("EXTRA_SYMBOLS", "").split(",") if x.strip()}  # ajout sans toucher au code
 NUM = (r"(\d{1,3}(?:[ \u00a0\u202f\u2009']\d{3})+(?:[.,]\d+)?(?!\d)"   # 3 650.25
        r"|\d{1,3}(?:,\d{3})+\.\d+"                                   # 3,650.25
        r"|\d+(?:[.,]\d+)?)")
@@ -547,6 +820,8 @@ def parse_signal(T):
     tp = tps.get(TP_PICK) or tps[min(tps)]
     entry = find_num(r"(?:ENTR[\u00c9E]E|ENTRY|PRICE|PRIX|@)", T) or 0.0
     lot = find_num(r"\bLOTS?\b", T) or 0.0
+    if LOT_CAP > 0 and lot > LOT_CAP:
+        lot = LOT_CAP
     if entry <= 0:  # sans prix d'entree = recap/stat, pas un signal
         return None
     ok = (sl < entry < tp) if side == "BUY" else (tp < entry < sl)
@@ -680,6 +955,15 @@ def process(db, out_dir, msg_id, reply_to, text, ts):
     T = text.upper()
     if RE_RECAP.search(T):
         log.info("RECAP ignore msg=%s", msg_id)
+        return None
+    ev, n = result_event(T)
+    if ev:                   # RR1/RR2/TP/SL/BE touche : carte image, jamais de commande pour l'EA
+        try:
+            bot_result_card(db, out_dir, msg_id, T, ts, ev, n)
+        except Exception:
+            log.exception("carte resultat msg=%s", msg_id)
+        if ev != "RR_HIT":
+            mark_closed(db, T, ts)
         return None
     if RE_RESULT.search(T):  # TP/SL/BE touche : trade termine, aucune commande
         mark_closed(db, T, ts)
@@ -936,6 +1220,35 @@ def selftest():
     check("+  BE sans reponse ni actif unique -> ignore (jamais de BE global)", n() == before and c is None)
     c = process(db, out, 109, 101, "BE 94900.5", t0 + 80)
     check("+  BE avec prix explicite", c and c["price"] == 94900.5)
+    # --- vrais formats du bot (17/12/2026) ---
+    REAL = "\U0001F7E2 AUS200 M1 \u2014 QML ACHAT \u00b7 r\u00e9action PIN BAR\n\U0001F4CD Entr\u00e9e 8 740.50\n\U0001F6E1 SL 8 737.65\n\U0001F3AF TP1 8 749.04 (RR fixe) \u00b7 RR 3.00\n\U0001F3AF TP2 \u2014\n\U0001F512 BE \u2192 RR2\n\U0001F4B0 Lot 33.5 \u00b7 risque 61.00 $"
+    c = process(db, out, 900, None, REAL, t0 + 200)
+    check("R1. Format reel du bot AUS200 -> OPEN", c and c["kind"] == "OPEN" and c["symbol"] == "AUS200" and c["side"] == "BUY" and c["sl"] == 8737.65 and c["tp"] == 8749.04 and c["lot"] == 33.5)
+    c = process(db, out, 901, None, REAL.replace("AUS200", "AUS200m").replace("8 740.50", "8 741.50"), t0 + 210)
+    check("R2. Suffixe broker AUS200m accepte", c and c["symbol"] == "AUS200")
+    MKT = "\U0001F534 XAUUSD M5 \u2014 VENTE MARCH\u00c9 (direct)\n\U0001F4CD Entr\u00e9e 3 624.90\n\U0001F6E1 SL 3 629.90\n\U0001F3AF TP1 3 609.90\n\U0001F512 BE \u2192 RR2\n\U0001F4B0 Lot 0.01"
+    c = process(db, out, 902, None, MKT, t0 + 220)
+    check("R3. Message test MARCHE direct (sans risque) -> OPEN", c and c["kind"] == "OPEN" and c["side"] == "SELL" and c["lot"] == 0.01)
+    # --- cartes resultat depuis les messages du bot ---
+    rep_dir = out / "reports"
+    nrep = lambda: len(list(rep_dir.glob("rep_gw_*.txt"))) if rep_dir.exists() else 0
+    SIGA = "\U0001F7E2 AUS200 M1 \u2014 QML ACHAT \u00b7 r\u00e9action PIN BAR\n\U0001F4CD Entr\u00e9e 8 735.20\n\U0001F6E1 SL 8 730.79\n\U0001F3AF TP1 8 748.44 (RR fixe) \u00b7 RR 3.00\n\U0001F3AF TP2 \u2014\n\U0001F512 BE \u2192 RR2\n\U0001F4B0 Lot 21.58 \u00b7 risque 60.98 $"
+    process(db, out, 950, None, SIGA, t0 + 300)
+    b0, c0 = nrep(), n()
+    c = process(db, out, 951, None, "\U0001F7E1 RR1 \u2705 \u2014 AUS200 BUY", t0 + 310)
+    check("K1. RR1 du bot -> carte, aucune commande EA", c is None and nrep() == b0 + 1 and n() == c0)
+    process(db, out, 951, None, "\U0001F7E1 RR1 \u2705 \u2014 AUS200 BUY", t0 + 310)
+    check("K2. meme message RR1 relu (redemarrage) -> pas de 2e carte", nrep() == b0 + 1)
+    process(db, out, 953, None, "\U0001F7E1 RR2 \u2705 \u2014 AUS200 BUY", t0 + 320)
+    process(db, out, 954, None, "\U0001F3AF TP \u2705 \u2014 AUS200 BUY (+3.0R)", t0 + 330)
+    check("K3. RR2 puis TP -> 3 cartes en tout", nrep() == b0 + 3)
+    last = sorted(rep_dir.glob("rep_gw_*.txt"))[-1]
+    rr = read_kv(last)
+    check("K4. carte TP : kind, resultat +3.0R, tf M1", rr["kind"] == "TP_HIT" and float(rr["result_r"]) == 3.0 and rr["tf"] == "M1" and rr["symbol"] == "AUS200")
+    check("K5. rendu image OK", render_trade_card(rr, tmp / "k.png") and (tmp / "k.png").stat().st_size > 5000)
+    b1 = nrep()
+    process(db, out, 955, None, "\U0001F534 SL \u274c \u2014 GBPUSD SELL (-1.0R)", t0 + 340)
+    check("K6. resultat d'un signal inconnu -> rien", nrep() == b1)
     # --- commandes Telegram ---
     handle_control(db, out, "/stop")
     before = n()
