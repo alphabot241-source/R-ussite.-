@@ -34,6 +34,10 @@ OUT_DIR = Path(_od) if _od else Path(os.environ.get("APPDATA", ".")) / "MetaQuot
 DB_PATH = os.environ.get("DB_PATH") or ("/tmp/gateway.db" if os.environ.get("RENDER") else "gateway.db")
 
 LOT_CAP = float(os.environ.get("LOT_CAP") or 0)   # >0 : plafonne le lot du signal (tests Demo)
+FOLLOW_BOT_RISK = os.environ.get("FOLLOW_BOT_RISK", "1") != "0"   # le risque ($) ecrit dans le signal du bot prime sur /risk
+RISK_CAP = float(os.environ.get("RISK_CAP") or 0)                # >0 : plafond de securite en $ par trade, quoi que dise le bot
+FIRE = os.environ.get("FIRE", "\U0001F525")                       # emoji anime envoye en reponse apres un TP
+DUP_NOTES = os.environ.get("DUP_NOTES", "0") == "1"   # 1 = explique aussi chaque doublon dans le groupe
 DEDUP_WINDOW_H = 24      # meme contenu de signal dans cette fenetre = doublon
 TP_PICK = 1              # si le signal contient TP1/TP2/TP3 : lequel envoyer a l'EA
 POLL_SEC = 45            # filet de securite : relit les derniers messages (reconnexion)
@@ -49,9 +53,17 @@ UNCONSUMED_SEC = 60          # commande non lue par l'EA depuis X s => alerte da
 REBUILD_N = 120             # demarrage a froid : nb de messages rejoues pour reconstruire la base
 FRESH_SEC = 90               # messages plus recents que ca : laisses au traitement normal (envoyes a l'EA)
 FORWARD_EA_EVENTS = False    # ancien journal events.log (remplace par les rapports de l'EA)  # renvoie le journal de l'EA dans tes "Messages enregistres" Telegram
+# --- Garde-fous anti-rafale (ne plus jamais ouvrir 10 trades du meme setup) ---
+CLUSTER_MIN = 30         # fenetre (min) : meme symbole + meme sens deja suivi = pas de 2e entree
+CLUSTER_PCT = 0.15       # ecart d'entree (%) en dessous duquel c'est le "meme setup"
+MAX_OPEN_PER_SYMBOL = 1  # nb max de signaux actifs par symbole (tous sens)
+MAX_OPEN_TOTAL = 5       # nb max de signaux actifs au total
+BURST_N = 3              # si BURST_N entrees ou plus en BURST_SEC secondes => coupe-circuit /stop automatique
+BURST_SEC = 120
 # ====================================================================
 
 log = logging.getLogger("gateway")
+BOT_MEDIA = {}   # msg_id -> photo du bot AlphaBot (reutilisee telle quelle dans le groupe de rapports)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS signals(
@@ -234,6 +246,7 @@ SKIP_REASONS = {
     "TP_TOO_CLOSE": "TP trop proche ou déjà dépassé",
     "RISK_LOT": "Risque demandé impossible à respecter (tolérance / pas de lot du broker)",
     "NO_PRICE": "Pas de cotation",
+    "SYMBOL_BUSY": "Une position est déjà ouverte sur ce symbole (une seule à la fois)",
     "NOT_READY": "EA joignable mais le trading est bloqué côté MT5",
     "MARKET_CLOSED": "Symbole non tradable (marché fermé ?)",
 }
@@ -429,7 +442,7 @@ def render_card(r, path):
 
 # ============================== IMAGES "TRADING" ==============================
 CARD_KINDS = {"SIGNAL", "OPENED", "RR_HIT", "TP_HIT", "SL_HIT", "BE_HIT"}
-RESULT_CARDS = os.environ.get("RESULT_CARDS", "1") != "0"   # 0 = pas de carte issue des messages du bot (si l'EA envoie deja RR/TP/SL)
+RESULT_CARDS = os.environ.get("RESULT_CARDS", "0") != "0"   # 0 = pas de carte issue des messages du bot (si l'EA envoie deja RR/TP/SL)
 
 
 def _fnum(r, *keys):
@@ -495,7 +508,7 @@ def render_trade_card(r, path):
             rr_hit = int(float(r.get("rr", 0))) if kind == "RR_HIT" else (99 if kind == "TP_HIT" else int(float(r.get("reached", 0))))
         except ValueError:
             pass
-        BG, PANEL, GRID, TXT, MUT = "#0b1220", "#111a2e", "#1e293b", "#e2e8f0", "#8b9ab3"
+        BG, PANEL, GRID, TXT, MUT = "#ffffff", "#f8fafc", "#e2e8f0", "#1e293b", "#64748b"   # theme clair, comme les images du bot
         GRN, RED, AMB = "#22c55e", "#ef4444", "#f59e0b"
         W, H = 1200, 790
         img = Image.new("RGB", (W, H), BG)
@@ -521,7 +534,7 @@ def render_trade_card(r, path):
         # ---- zone graphique
         px0, px1, top, bot = 40, 925, 130, 640
         d.rounded_rectangle([px0 - 10, top - 14, W - 28, bot + 14], 16, fill=PANEL)
-        levels = [(tp, "TP", GRN, rr_hit >= 99), (entry, "ENTRÉE", "#e2e8f0", True), (sl, "SL", RED, kind == "SL_HIT")]
+        levels = [(tp, "TP", GRN, rr_hit >= 99), (entry, "ENTRÉE", "#1e293b", True), (sl, "SL", RED, kind == "SL_HIT")]
         for n in (1, 2, 3, 4):
             if n * risk < abs(tp - entry) - risk * 0.05:
                 levels.append((entry + sgn * n * risk, f"RR{n}", AMB, rr_hit >= n))
@@ -695,7 +708,7 @@ def bot_result_card(db, out_dir, msg_id, T, ts, ev, n):
         return
     if db.execute("SELECT 1 FROM events WHERE msg_id=? AND kind=?", (msg_id, ev)).fetchone():
         return                                                   # meme message relu (redemarrage / poll) : deja traite
-    q = "SELECT * FROM signals WHERE symbol=? AND status NOT IN ('CLOSED','SKIPPED') AND ts>?"
+    q = "SELECT * FROM signals WHERE symbol=? AND status='OPENED' AND ts>?"   # jamais de carte pour un trade non ouvert sur MT5
     a = [sym, ts - 48 * 3600]
     if sd:
         q += " AND side=?"
@@ -707,7 +720,7 @@ def bot_result_card(db, out_dir, msg_id, T, ts, ev, n):
         db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (eid, row["signal_id"], ev, msg_id, ts))
         db.commit()
         rr = re.search(r"\(\s*([+-]?\d+(?:[.,]\d+)?)\s*R\s*\)", T)
-        rep = {"kind": ev, "src": "bot", "signal_id": row["signal_id"], "symbol": row["symbol"], "side": row["side"],
+        rep = {"kind": ev, "src": "bot", "msg_id": msg_id, "signal_id": row["signal_id"], "symbol": row["symbol"], "side": row["side"],
                "digits": price_digits(row["entry"], row["sl"], row["tp"]),
                "entry": row["entry"], "sl": row["sl"], "tp": row["tp"], "lot": row["lot"], **signal_meta(row["raw"])}
         if n:
@@ -720,27 +733,79 @@ def bot_result_card(db, out_dir, msg_id, T, ts, ev, n):
         return
 
 
-async def forward_reports(client):
+def sync_status(db, r):
+    """Etat REEL venu de l'EA (OPENED / SKIPPED / CLOSED) ; renvoie le signal_id concerne (ou None)."""
+    if db is None:
+        return None
+    k = r.get("kind")
+    new = {"OPENED": "OPENED", "SKIPPED": "SKIPPED", "FAILED": "SKIPPED",
+           "TP_HIT": "CLOSED", "SL_HIT": "CLOSED", "BE_HIT": "CLOSED", "CLOSE_OK": "CLOSED", "BE_CLOSED": "CLOSED"}.get(k)
+    sid = r.get("signal_id")
+    if not sid and k not in ("EA_START", "CTRL", "GW_NOTE", "SIGNAL"):
+        sym = find_symbol((r.get("symbol") or "").upper())
+        frm = "RECEIVED" if k in ("OPENED", "SKIPPED", "FAILED") else "OPENED"
+        row = db.execute("SELECT signal_id FROM signals WHERE symbol=? AND side=? AND status=? ORDER BY ts DESC LIMIT 1",
+                         (sym, r.get("side"), frm)).fetchone() if sym else None
+        if row is None and sym and frm == "OPENED":       # rapport sans sens : le plus ancien ouvert sur ce symbole
+            row = db.execute("SELECT signal_id FROM signals WHERE symbol=? AND status='OPENED' ORDER BY ts ASC LIMIT 1", (sym,)).fetchone()
+        sid = row["signal_id"] if row else None
+    if sid and new:
+        db.execute("UPDATE signals SET status=? WHERE signal_id=? AND status IN ('RECEIVED','OPENED')", (new, sid))
+        db.commit()
+    return sid
+
+
+def get_rmsg(db, sid):
+    r = db.execute("SELECT value FROM settings WHERE key=?", ("rm:" + sid,)).fetchone() if db and sid else None
+    return int(r["value"]) if r else None
+
+
+def set_rmsg(db, sid, mid):
+    if db and sid and mid and get_rmsg(db, sid) is None:
+        set_setting(db, "rm:" + sid, mid)
+
+
+async def forward_reports(client, db=None):
     rdir = OUT_DIR / "reports"
     while True:
         await asyncio.sleep(2)
         try:
+            run_retries(db, OUT_DIR)
             files = sorted(rdir.glob("rep_*.txt")) if rdir.exists() else []
             for f in files:
                 try:
                     r = read_kv(f)
+                    kind = r.get("kind")
+                    sid = sync_status(db, r)
+                    if kind == "SKIPPED" and plan_retry(db, r, sid):
+                        (rdir / "done").mkdir(exist_ok=True)
+                        os.replace(f, rdir / "done" / f.name)          # pas de message "non pris" : on retente d'abord
+                        continue
+                    reply = get_rmsg(db, sid) if kind not in ("SIGNAL",) else None   # chaque rapport repond au message de SON signal
+                    if kind in ("TP_HIT", "SL_HIT", "BE_HIT", "RR_HIT", "CLOSE_OK", "BE_OK") and not r.get("balance"):
+                        acc = read_account(OUT_DIR)
+                        if acc and acc.get("balance"):
+                            r["balance"] = acc["balance"]                           # solde du compte apres l'evenement
                     text = card_caption(r) or format_report(r)
-                    sent = False
-                    if r.get("kind") in CARD_KINDS:
+                    if kind in ("TP_HIT", "SL_HIT", "BE_HIT", "CLOSE_OK") and r.get("balance"):
+                        text += f"\nSolde du compte : {_n(r, 'balance')} {r.get('currency', '')}".rstrip()
+                    media = BOT_MEDIA.get(int(r["msg_id"])) if str(r.get("msg_id", "")).isdigit() else None
+                    m = None
+                    if media is not None and kind == "SIGNAL":
+                        m = await client.send_file(REPORT_GROUP, media, caption=text)    # meme image que le bot
+                    elif kind in CARD_KINDS:
                         png = Path(tempfile.gettempdir()) / (f.stem + ".png")
-                        if render_trade_card(r, png) or (r.get("kind") == "OPENED" and render_card(r, png)):
-                            if r.get("kind") == "OPENED":
+                        if render_trade_card(r, png) or (kind == "OPENED" and render_card(r, png)):
+                            if kind == "OPENED":
                                 text = format_report(r)
-                            await client.send_file(REPORT_GROUP, str(png), caption=text)
-                            sent = True
+                            m = await client.send_file(REPORT_GROUP, str(png), caption=text, reply_to=reply)
                             png.unlink(missing_ok=True)
-                    if not sent:
-                        await client.send_message(REPORT_GROUP, text)
+                    if m is None:
+                        m = await client.send_message(REPORT_GROUP, text, reply_to=reply)
+                    if kind in ("SIGNAL", "OPENED"):
+                        set_rmsg(db, sid or r.get("signal_id"), getattr(m, "id", None))
+                    if kind == "TP_HIT" and FIRE:
+                        await client.send_message(REPORT_GROUP, FIRE * 3, reply_to=reply or getattr(m, "id", None))
                 except (OSError, ValueError) as e:      # fichier illisible : on ne bloque pas la file
                     log.warning("rapport %s illisible: %s", f.name, e)
                 (rdir / "done").mkdir(exist_ok=True)
@@ -1004,6 +1069,91 @@ def resolve_target(db, reply_to, T, ts):
     return None
 
 
+def entry_guard(db, out_dir, sig, ts):
+    """Renvoie un texte (raison du refus) ou None si l'entree est autorisee. Applique aussi le coupe-circuit."""
+    act = "status NOT IN ('CLOSED','SKIPPED')"
+    for r in db.execute(f"SELECT signal_id, entry FROM signals WHERE symbol=? AND side=? AND {act} AND ts>?",
+                        (sig["symbol"], sig["side"], ts - CLUSTER_MIN * 60)):
+        if r["entry"] and abs(sig["entry"] - r["entry"]) / r["entry"] * 100 <= CLUSTER_PCT:
+            return f"rafale : meme setup deja suivi ({r['signal_id']})"
+    n_sym = db.execute(f"SELECT COUNT(*) FROM signals WHERE symbol=? AND {act} AND ts>?",
+                       (sig["symbol"], ts - 48 * 3600)).fetchone()[0]
+    if n_sym >= MAX_OPEN_PER_SYMBOL:
+        return f"limite {MAX_OPEN_PER_SYMBOL} signal(aux) actif(s) sur {sig['symbol']}"
+    n_all = db.execute(f"SELECT COUNT(*) FROM signals WHERE {act} AND ts>?", (ts - 48 * 3600,)).fetchone()[0]
+    if n_all >= MAX_OPEN_TOTAL:
+        return f"limite {MAX_OPEN_TOTAL} signaux actifs au total"
+    n_burst = db.execute("SELECT COUNT(*) FROM signals WHERE status!='SKIPPED' AND ts>?", (ts - BURST_SEC,)).fetchone()[0]
+    if n_burst >= BURST_N:
+        set_setting(db, "enabled", 0)
+        emit(out_dir, {"id": fp("CTRL", "STOP", time.time_ns()), "kind": "CTRL", "action": "STOP",
+                       "value": "", "ts": int(time.time())})
+        log.error("COUPE-CIRCUIT : %s entrees en %ss => trading mis en PAUSE", n_burst, BURST_SEC)
+        return f"COUPE-CIRCUIT : {n_burst} entrees en {BURST_SEC}s, trading mis en PAUSE (/start pour reprendre)"
+    return None
+
+
+def be_from_text(text):
+    """Niveau de BE ecrit dans le signal du bot ("BE -> RR3") : renvoie 3.0, 0.0 si BE desactive, None si absent."""
+    T = (text or "").upper()
+    m = re.search(r"\bBE\b\s*(?:\u2192|->|=>|:|=)?\s*RR\s*(\d+(?:[.,]\d+)?)", T)
+    if m:
+        return to_f(m.group(1))
+    if re.search(r"\bBE\b\s*(?:\u2192|->|=>|:|=)?\s*(?:OFF|NON|AUCUN|D[\u00c9E]SACTIV)", T):
+        return 0.0
+    return None
+
+
+def bot_risk(text, setting):
+    """Risque en $ : celui du signal du bot s'il y en a un (et si FOLLOW_BOT_RISK), sinon /risk ; plafonne par RISK_CAP."""
+    r = signal_meta(text)["risk"] if FOLLOW_BOT_RISK else 0.0
+    r = r if r > 0 else setting
+    return min(r, RISK_CAP) if RISK_CAP > 0 and r > 0 else r
+
+
+def open_fields(st, sid, sym, side, entry, sl, tp, lot, text, msg_id, ts, cid=None):
+    return {"id": cid or sid, "kind": "OPEN", "signal_id": sid, "symbol": sym, "side": side, "entry": entry, "sl": sl,
+            "tp": tp, "lot": lot, "risk_usd": bot_risk(text, st["risk"]),
+            "be_rr": (lambda b: st["berr"] if b is None else b)(be_from_text(text)), "lock_usd": st["belock"],
+            "sl_widen_pct": st["widen"], "max_retry": MAX_RETRY, "risk_tol": RISK_TOL, "msg_id": msg_id, "ts": int(ts)}
+
+
+NOPRICE_RETRIES = int(os.environ.get("NOPRICE_RETRIES") or 3)   # "pas de cotation" : on redonne l'ordre a l'EA (il vient d'ajouter le symbole)
+NOPRICE_DELAY = float(os.environ.get("NOPRICE_DELAY") or 6)
+RETRY_Q = []      # [(heure, signal_id)]
+
+
+def plan_retry(db, r, sid, now=None):
+    """EA a repondu SKIPPED/NO_PRICE : programme un nouvel envoi (max NOPRICE_RETRIES, signal < 120 s). True = programme."""
+    now = now or time.time()
+    if r.get("reason") != "NO_PRICE" or not sid:
+        return False
+    row = db.execute("SELECT ts FROM signals WHERE signal_id=?", (sid,)).fetchone()
+    n = db.execute("SELECT COUNT(*) FROM events WHERE signal_id=? AND kind='RETRY'", (sid,)).fetchone()[0]
+    if not row or n >= NOPRICE_RETRIES or now - row["ts"] > 120:
+        return False
+    RETRY_Q.append((now + NOPRICE_DELAY, sid))
+    return True
+
+
+def run_retries(db, out_dir, now=None):
+    now = now or time.time()
+    due = [x for x in RETRY_Q if x[0] <= now]
+    for x in due:
+        RETRY_Q.remove(x)
+        row = db.execute("SELECT * FROM signals WHERE signal_id=?", (x[1],)).fetchone()
+        if not row or row["status"] in ("OPENED", "CLOSED"):
+            continue
+        n = db.execute("SELECT COUNT(*) FROM events WHERE signal_id=? AND kind='RETRY'", (x[1],)).fetchone()[0]
+        eid = fp("RETRY", x[1], n)
+        db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (eid, x[1], "RETRY", row["msg_id"], now))
+        db.execute("UPDATE signals SET status='RECEIVED' WHERE signal_id=?", (x[1],))
+        db.commit()
+        emit(out_dir, open_fields(get_settings(db), x[1], row["symbol"], row["side"], row["entry"], row["sl"], row["tp"],
+                                  row["lot"], row["raw"], row["msg_id"], row["ts"], cid=eid))
+        log.info("RELANCE %s/%s apres 'pas de cotation' (signal %s)", n + 1, NOPRICE_RETRIES, x[1])
+
+
 def _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig):
     content = fp(sig["symbol"], sig["side"], sig["entry"], sig["sl"], sig["tp"])
     row = db.execute("SELECT signal_id, fingerprint, status FROM signals WHERE msg_id=?", (msg_id,)).fetchone()
@@ -1030,9 +1180,17 @@ def _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig):
                      (content, ts - DEDUP_WINDOW_H * 3600)).fetchone()
     if dup:
         log.info("DOUBLON ignore (meme contenu que %s) msg=%s", dup["signal_id"], msg_id)
-        note_once(db, out_dir, msg_id, ts, "DUP",
+        if DUP_NOTES:
+          note_once(db, out_dir, msg_id, ts, "DUP",
                   f"Signal {sig['symbol']} {sig['side']} ignore (anti-doublon) | Meme contenu qu'un signal deja recu "
                   f"il y a moins de {DEDUP_WINDOW_H} h. Change l'entree, le SL ou le TP pour un nouveau test.")
+        return None
+    why = entry_guard(db, out_dir, sig, ts)
+    if why:
+        log.warning("ENTREE BLOQUEE (%s) msg=%s %s %s", why, msg_id, sig["side"], sig["symbol"])
+        if DUP_NOTES or why.startswith("COUPE-CIRCUIT"):
+            note_once(db, out_dir, msg_id, ts, "GUARD",
+                      f"Signal {sig['symbol']} {sig['side']} NON envoye a l'EA | {why}")
         return None
     sid = fp(msg_id, content)
     st = get_settings(db)
@@ -1046,13 +1204,9 @@ def _handle_signal(db, out_dir, msg_id, reply_to, text, ts, sig):
         note_once(db, out_dir, msg_id, ts, "PAUSE",
                   f"Signal {sig['symbol']} {sig['side']} NON envoye a l'EA | Trading en PAUSE (/stop). Envoie /start pour reprendre.")
         return None
-    cmd = emit(out_dir, {"id": sid, "kind": "OPEN", "signal_id": sid, "symbol": sig["symbol"],
-                          "side": sig["side"], "entry": sig["entry"], "sl": sig["sl"],
-                          "tp": sig["tp"], "lot": sig["lot"], "risk_usd": st["risk"], "be_rr": st["berr"], "lock_usd": st["belock"],
-                          "sl_widen_pct": st["widen"], "max_retry": MAX_RETRY, "risk_tol": RISK_TOL,
-                          "msg_id": msg_id, "ts": int(ts)})
+    cmd = emit(out_dir, open_fields(st, sid, sig["symbol"], sig["side"], sig["entry"], sig["sl"], sig["tp"], sig["lot"], text, msg_id, ts))
     if SIGNAL_CARDS:
-        write_report(out_dir, {"kind": "SIGNAL", "src": "bot", "signal_id": sid, "symbol": sig["symbol"], "side": sig["side"],
+        write_report(out_dir, {"kind": "SIGNAL", "src": "bot", "msg_id": msg_id, "signal_id": sid, "symbol": sig["symbol"], "side": sig["side"],
                                "digits": price_digits(sig["entry"], sig["sl"], sig["tp"]), "entry": sig["entry"],
                                "sl": sig["sl"], "tp": sig["tp"], "lot": sig["lot"], **signal_meta(text)})
     return cmd
@@ -1194,6 +1348,51 @@ async def forward_events(client):
             log.warning("forward_events: %s", e)
 
 
+# ============================== PILOTAGE (commandes dans le groupe de rapports) ==============================
+PILOT_HELP = ("Pilotage :\n/status : tout l'etat (EA, compte, positions, signaux)\n/positions : positions reelles sur MT5\n"
+              "/signals : derniers signaux recus et ce qu'ils sont devenus\n/account : compte MT5\n/ping : teste l'EA\n"
+              "/stop /start /risk 50 /auto /be 1 /berr 2 /widen 10 : reglages")
+STATUS_FR = {"RECEIVED": "envoye a l'EA (en attente)", "OPENED": "OUVERT sur MT5", "SKIPPED": "non pris",
+             "CLOSED": "termine"}
+
+
+def _ago(sec):
+    sec = int(max(0, sec))
+    return f"{sec}s" if sec < 90 else (f"{sec // 60} min" if sec < 5400 else f"{sec / 3600:.1f} h")
+
+
+def pilot_text(db, out_dir, cmd, now=None):
+    """Reponse texte a /status /positions /signals (None = pas une commande de pilotage)."""
+    now = now or time.time()
+    acc = read_account(out_dir)
+    if cmd == "/positions":
+        if not acc:
+            return "Aucune donnee du compte (EA pas lance ?)."
+        return format_account(acc, now)
+    if cmd == "/signals":
+        rows = db.execute("SELECT * FROM signals ORDER BY ts DESC LIMIT 10").fetchall()
+        if not rows:
+            return "Aucun signal suivi."
+        out = ["Derniers signaux (du plus recent) :"]
+        for r in rows:
+            out.append(f"- {r['symbol']} {r['side']} | entree {r['entry']:g} SL {r['sl']:g} TP {r['tp']:g}\n"
+                       f"  {STATUS_FR.get(r['status'], r['status'])} | il y a {_ago(now - r['ts'])}")
+        return "\n".join(out)
+    if cmd == "/status":
+        st = get_settings(db)
+        cnt = {k: db.execute("SELECT COUNT(*) FROM signals WHERE status=? AND ts>?", (k, now - 48 * 3600)).fetchone()[0]
+               for k in ("RECEIVED", "OPENED")}
+        pend = len(list(Path(out_dir).glob("cmd_*.txt"))) if Path(out_dir).exists() else 0
+        lp = STATE.get("last_poll")
+        out = [describe(st), "",
+               f"EA : {'joignable, derniere lecture il y a ' + _ago(now - lp) if lp else 'jamais vue depuis le demarrage'}",
+               f"Commandes en attente de lecture par l'EA : {pend}",
+               f"Signaux (48 h) : {cnt['OPENED']} ouvert(s) sur MT5, {cnt['RECEIVED']} envoye(s) en attente", ""]
+        out.append(format_account(acc, now) if acc else "Compte : aucune donnee.")
+        return "\n".join(out)
+    return None
+
+
 async def send_account(client):
     d = read_account(OUT_DIR)
     txt = format_account(d) if d else "Compte : aucune donnee (EA pas lance ou account.txt absent)."
@@ -1227,6 +1426,10 @@ async def main():
         text = m.raw_text or ""
         if not text.strip() or seen.get(m.id) == text:
             return
+        if getattr(m, "photo", None):
+            BOT_MEDIA[m.id] = m.photo
+            while len(BOT_MEDIA) > 300:
+                BOT_MEDIA.pop(next(iter(BOT_MEDIA)))
         try:
             process(db, OUT_DIR, m.id, m.reply_to_msg_id, text, m.date.timestamp())
             seen[m.id] = text
@@ -1241,6 +1444,26 @@ async def main():
     async def _edit(e):
         await handle(e.message)
 
+    @client.on(events.NewMessage(chats=REPORT_GROUP, outgoing=True))   # tes commandes tapees dans le groupe de rapports
+    async def _pilot(e):
+        t = (e.raw_text or "").strip()
+        if not t.startswith("/"):
+            return
+        c = t.split()[0].lower().split("@")[0]
+        try:
+            if c == "/account":
+                await send_account(client)
+                return
+            r = pilot_text(db, OUT_DIR, c)
+            if r is None and c in ("/help", "/aide"):
+                r = PILOT_HELP
+            if r is None:
+                r = handle_control(db, OUT_DIR, t)
+            if r:
+                await client.send_message(REPORT_GROUP, r)
+        except Exception:
+            log.exception("Erreur commande groupe %s", t)
+
     @client.on(events.NewMessage(chats="me"))  # tes commandes : "Messages enregistres"
     async def _ctl(e):
         t = (e.raw_text or "").strip()
@@ -1250,7 +1473,7 @@ async def main():
             if t.split()[0].lower().split("@")[0] == "/account":
                 await send_account(client)
                 return
-            r = handle_control(db, OUT_DIR, t)
+            r = pilot_text(db, OUT_DIR, t.split()[0].lower().split("@")[0]) or handle_control(db, OUT_DIR, t)
             if r:
                 await client.send_message("me", r)
         except Exception:
@@ -1281,7 +1504,7 @@ async def main():
             await asyncio.sleep(POLL_SEC)
 
     tasks = [asyncio.create_task(poll()), asyncio.create_task(report_account(client)),
-             asyncio.create_task(forward_reports(client)), asyncio.create_task(watch_unconsumed(client))]
+             asyncio.create_task(forward_reports(client, db)), asyncio.create_task(watch_unconsumed(client))]
     if FORWARD_EA_EVENTS:
         tasks.append(asyncio.create_task(forward_events(client)))
     await client.run_until_disconnected()
@@ -1347,7 +1570,14 @@ def selftest():
     nrep = lambda: len(list(rep_dir.glob("rep_gw_*.txt"))) if rep_dir.exists() else 0
     SIGA = "\U0001F7E2 AUS200 M1 \u2014 QML ACHAT \u00b7 r\u00e9action PIN BAR\n\U0001F4CD Entr\u00e9e 8 735.20\n\U0001F6E1 SL 8 730.79\n\U0001F3AF TP1 8 748.44 (RR fixe) \u00b7 RR 3.00\n\U0001F3AF TP2 \u2014\n\U0001F512 BE \u2192 RR2\n\U0001F4B0 Lot 21.58 \u00b7 risque 60.98 $"
     process(db, out, 950, None, SIGA, t0 + 300)
+    cmdf = sorted(out.glob("cmd_*.txt"))
+    check("B1. BE -> RR2 du signal du bot lu et transmis a l'EA", any("be_rr=2.0" in f.read_text() for f in cmdf))
+    c3 = process(db, out, 7001, None, SIGA.replace("AUS200", "GBPJPY").replace("8 735.20", "8 636.20").replace("8 730.79", "8 631.79").replace("8 748.44", "8 649.44").replace("BE \u2192 RR2", "BE \u2192 RR3"), t0 + 299)
+    check("B2. le bot passe a BE -> RR3 : l'EA recoit be_rr=3", c3 and c3.get("be_rr") == 3.0)
     b0, c0 = nrep(), n()
+    process(db, out, 949, None, "\U0001F7E1 RR1 \u2705 \u2014 AUS200 BUY", t0 + 301)
+    check("S1. signal non ouvert sur MT5 -> AUCUNE carte resultat", nrep() == b0)
+    sync_status(db, {"kind": "OPENED", "symbol": "AUS200m", "side": "BUY"})   # l'EA confirme l'ouverture
     c = process(db, out, 951, None, "\U0001F7E1 RR1 \u2705 \u2014 AUS200 BUY", t0 + 310)
     check("K1. RR1 du bot -> carte, aucune commande EA", c is None and nrep() == b0 + 1 and n() == c0)
     process(db, out, 951, None, "\U0001F7E1 RR1 \u2705 \u2014 AUS200 BUY", t0 + 310)
@@ -1724,6 +1954,9 @@ async def supervisor():
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
+        # les anciens tests empilent des signaux sur les memes actifs : garde-fous neutralises pour eux
+        CLUSTER_PCT, MAX_OPEN_PER_SYMBOL, MAX_OPEN_TOTAL, BURST_N = -1, 999, 999, 999
+        RESULT_CARDS = DUP_NOTES = True
         sys.exit(0 if selftest() else 1)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     start_http(int(os.environ.get("PORT", "10000")))
