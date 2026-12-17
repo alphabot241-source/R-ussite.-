@@ -317,7 +317,7 @@ def format_report(r):
     if k == "SKIPPED":
         why = SKIP_REASONS.get(r.get("reason", ""), r.get("reason", "?"))
         extra = f"\nSpread : {_px(r, 'spread')}" if r.get("reason") == "SPREAD" else ""
-        if r.get("reason") in ("NOT_READY", "MARKET_CLOSED") and r.get("note"):
+        if r.get("reason") in ("NOT_READY", "MARKET_CLOSED", "NO_PRICE", "NO_SYMBOL", "ENTRY_FAR") and r.get("note"):
             extra = f"\nDétail : {r['note']}"
         return f"⛔ Signal {head} NON pris sur {B}\nRaison : {why}{extra}"
     if k == "FAILED":
@@ -352,7 +352,8 @@ def format_report(r):
     if k == "MOD_FAILED":
         return f"🚨 Modification SL/TP échouée sur {head} ({B}) : {r.get('note', '')}"
     if k == "CLOSE_OK":
-        return f"✅ {head} clôturé sur {B} | résultat {_n(r, 'profit')} $"
+        why = f" ({r['why']})" if r.get("why") else ""
+        return f"✅ {head} clôturé sur {B}{why} | résultat {_n(r, 'profit')} $"
     if k == "CLOSE_FAILED":
         return f"🚨 Clôture échouée sur {head} ({B}) : {r.get('note', '')}"
     if k == "NOTFOUND":
@@ -441,7 +442,7 @@ def render_card(r, path):
 
 
 # ============================== IMAGES "TRADING" ==============================
-CARD_KINDS = {"SIGNAL", "OPENED", "RR_HIT", "TP_HIT", "SL_HIT", "BE_HIT"}
+CARD_KINDS = {"SIGNAL", "OPENED", "RR_HIT", "TP_HIT", "SL_HIT", "BE_HIT", "CLOSE_OK"}
 RESULT_CARDS = os.environ.get("RESULT_CARDS", "0") != "0"   # 0 = pas de carte issue des messages du bot (si l'EA envoie deja RR/TP/SL)
 
 
@@ -479,7 +480,8 @@ def _badge(r):
             "RR_HIT": (f"RR{n} ATTEINT", "#f59e0b"),
             "TP_HIT": (f"TAKE PROFIT  {rs}".strip(), "#22c55e"),
             "SL_HIT": (f"STOP LOSS  {rs}".strip(), "#ef4444"),
-            "BE_HIT": (f"BREAK-EVEN  {rs}".strip(), "#94a3b8")}.get(k, (k, "#94a3b8"))
+            "BE_HIT": (f"BREAK-EVEN  {rs}".strip(), "#94a3b8"),
+            "CLOSE_OK": (f"CLÔTURÉ  {rs}".strip(), "#64748b")}.get(k, (k, "#94a3b8"))
 
 
 def render_trade_card(r, path):
@@ -602,7 +604,7 @@ def render_trade_card(r, path):
         boxes = [("ENTRÉE", fmt(entry), TXT), ("STOP LOSS", fmt(sl), RED), ("TAKE PROFIT", fmt(tp), GRN)]
         lot = _fnum(r, "lot")
         boxes.append(("LOT", f"{lot:g}" if lot else "—", TXT))
-        if kind in ("TP_HIT", "SL_HIT", "BE_HIT") and res is not None:
+        if kind in ("TP_HIT", "SL_HIT", "BE_HIT", "CLOSE_OK") and res is not None:
             boxes.append(("RÉSULTAT", f"{res:+.1f} R", GRN if res > 0 else (RED if res < 0 else MUT)))
         else:
             boxes.append(("RISQUE / GAIN", f"1 : {tp_rr:.1f}", AMB))
@@ -613,6 +615,13 @@ def render_trade_card(r, path):
             d.text((x + 16, 680), lab, font=_font(17, True), fill=MUT)
             d.text((x + 16, 706), val, font=_font(31, True), fill=c)
         d.text((40, 760), "AlphaBot Gateway", font=_font(16), fill=MUT)
+        bal = _fnum(r, "balance")                               # solde reel du compte MT5, dessine sur l'image
+        if bal is not None:
+            cur = r.get("currency", "")
+            eq = _fnum(r, "equity")
+            tb = f"SOLDE {bal:,.2f} {cur}".replace(",", " ") + (f"   ·   ÉQUITÉ {eq:,.2f}".replace(",", " ") if eq is not None else "")
+            fbal = _font(20, True)
+            d.text(((W - d.textlength(tb, font=fbal)) / 2, 756), tb, font=fbal, fill=TXT)
         ts = time.strftime("%d/%m/%Y %H:%M UTC", time.gmtime())
         d.text((W - 40 - d.textlength(ts, font=_font(16)), 760), ts, font=_font(16), fill=MUT)
         img.save(path)
@@ -803,7 +812,11 @@ async def forward_reports(client, db=None):
                             r["balance"] = acc["balance"]                           # solde du compte apres l'evenement
                     text = card_caption(r) or format_report(r)
                     if kind in ("TP_HIT", "SL_HIT", "BE_HIT", "CLOSE_OK") and r.get("balance"):
+                        if kind != "CLOSE_OK" and r.get("profit"):
+                            text += f"\nRésultat net : {_n(r, 'profit')} {r.get('currency', '')}".rstrip()
                         text += f"\nSolde du compte : {_n(r, 'balance')} {r.get('currency', '')}".rstrip()
+                        if r.get("equity"):
+                            text += f"\nÉquité : {_n(r, 'equity')} | Positions ouvertes : {r.get('positions', '?')}"
                     media = BOT_MEDIA.get(int(r["msg_id"])) if str(r.get("msg_id", "")).isdigit() else None
                     m = None
                     if kind in CARD_KINDS and not _bars(r):        # pas de bougies cote EA : on reprend l'image du bot
